@@ -350,3 +350,32 @@ def test_cache_eviction_never_touches_bt_dir(tmp_path):
 
     evict_cache_to_limit(manager._config.repos_path, 0, "LRU")
     assert (tmp_path / "bt-data" / "torrents" / "keep.bin").exists()
+
+
+# ---------------------------------------------------------------------------
+# Provider wiring (P0-1 regression: per-scan factory raised ImportError)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_seed_candidates_uses_manager_providers(tmp_path):
+    """The scan must use the providers built once in BtManager.start(), never
+    a per-scan factory (which previously raised ImportError, silently)."""
+
+    class FakeProvider:
+        def __init__(self):
+            self.calls = []
+
+        async def resolve_repo(self, client, repo_type, repo_id, commit):
+            self.calls.append((repo_type, repo_id, commit))
+            return []
+
+    provider = FakeProvider()
+    manager = FakeManager(tmp_path)
+    manager.providers = {"pirateface": provider}
+    seeder = _seeder(manager)
+    ctx = BtFileContext(
+        repo_type="models", org="org", repo="repo", commit=COMMIT,
+        file_path="model.bin", file_size=100, expected_sha256=SHA,
+    )
+    await seeder._seed_candidates({("models", "org/repo", COMMIT): [ctx]}, seed_ratio=1)
+    assert provider.calls == [("models", "org/repo", COMMIT)]

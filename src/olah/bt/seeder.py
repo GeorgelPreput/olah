@@ -200,10 +200,9 @@ class Seeder:
     ) -> None:
         import httpx
 
-        from olah.bt.catalogs import build_providers
-
         source_names = [s.strip() for s in self._config.bt_sources.split(",") if s.strip()]
-        providers = build_providers(self._config, self._manager.bt_data_path)
+        # Providers are built once in BtManager.start(); never per scan.
+        providers = self._manager.providers
         async with httpx.AsyncClient(timeout=30) as client:
             for (repo_type, repo_id, commit), ctxs in grouped.items():
                 if self._stopped:
