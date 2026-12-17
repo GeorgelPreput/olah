@@ -273,6 +273,9 @@ class Seeder:
         cache_by_path = {c.file_path: c for c in ctxs}
 
         ok = True
+        # Final files this attempt created (not short-circuited pre-existing
+        # copies). On failure only these may be removed — never the whole dir.
+        created: List[str] = []
         for index, (rel_path, size, flags) in enumerate(entries):
             if bt_verify.is_pad_entry(rel_path, flags):
                 continue
@@ -282,9 +285,13 @@ class Seeder:
             if ctx is not None:
                 # HF-origin: materialize into the BT dir with streaming SHA verify.
                 # rel_path is the full disk-relative path libtorrent writes.
+                final_path = os.path.join(save_path, *rel_path.split("/"))
+                pre_existed = os.path.exists(final_path) and os.path.getsize(final_path) == size
                 if not await self._materialize_from_cache(ctx, infohash_v1, rel_path, size):
                     ok = False
                     break
+                if not pre_existed:
+                    created.append(final_path)
             else:
                 # Must already exist as a verified swarm-origin copy.
                 file_path = os.path.join(save_path, *rel_path.split("/"))
@@ -292,7 +299,7 @@ class Seeder:
                     ok = False
                     break
         if not ok:
-            _delete_staging(save_path, infohash_v1)
+            self._cleanup_failed_attempt(save_path, infohash_v1, created)
             return False
 
         # All files verified/materialized: separate seed handle, seed_mode flag
@@ -300,7 +307,9 @@ class Seeder:
         # enforced by the engine command handler).
         baseline = await engine.add_seed_torrent(infohash_v1, torrent_bytes, listing)
         if baseline is None:
-            _delete_staging(save_path, infohash_v1)
+            # Already seeding / fetch work pending / engine down: the data may
+            # be shared with live state, so preserve it (P1-2).
+            self._cleanup_failed_attempt(save_path, infohash_v1, created)
             return False
         self._state[infohash_v1] = {
             "origin": "hf" if any(c.file_path in cache_by_path for c in ctxs) else "swarm",
@@ -369,6 +378,31 @@ class Seeder:
         return True
 
     # ------------------------------------------------------- budget/cleanup
+
+    def _cleanup_failed_attempt(self, save_path: str, infohash_v1: str, created: List[str]) -> None:
+        """P1-2: never rmtree the torrent dir; live engine state owns shared data.
+
+        When a fetch job/child, seed handle, or verified manifest exists for
+        the infohash (the engine may have deferred the seed for exactly that
+        reason), everything is preserved. Otherwise only files this attempt
+        created are removed, along with dirs they left empty on their path.
+        """
+        check = getattr(self._manager, "infohash_has_live_state", None)
+        if check is not None and check(infohash_v1):
+            logger.info(f"BT seeding: preserving data for {infohash_v1}; live engine state")
+            return
+        for path in created:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            d = os.path.dirname(path)
+            while d == save_path or d.startswith(save_path + os.sep):
+                try:
+                    os.rmdir(d)  # succeeds only when empty
+                except OSError:
+                    break
+                d = os.path.dirname(d)
 
     async def _budget_ok(self) -> bool:
         max_size = self._config.bt_max_size
@@ -504,7 +538,3 @@ def _torrent_paths(engine, torrent_bytes: bytes):
         return None
 
 
-def _delete_staging(save_path: str, infohash_v1: str) -> None:
-    import shutil
-
-    shutil.rmtree(save_path, ignore_errors=True)

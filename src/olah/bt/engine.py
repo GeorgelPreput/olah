@@ -764,16 +764,18 @@ class BtManager:
             return ctx.dedup_key() in self._interest
 
     def infohash_has_live_state(self, infohash: str) -> bool:
-        """True when fetch or verified state exists for the infohash.
+        """True when fetch/seed/verified state exists for the infohash.
 
-        Data-safety guard (P2-3): torrent data shared with a live fetch job
-        or a verified sibling manifest must never be torn down because one
-        child failed. Engine-thread dicts are read under _state_lock, same
-        as status()/get_verified().
+        Seeder cleanup guard (P1-2): torrent data shared with an active fetch
+        job, a queued/active child, a seed handle, or a verified manifest must
+        never be torn down. Engine-thread dicts are read under _state_lock,
+        same as status()/get_verified().
         """
         with self._state_lock:
             job = self._torrent_jobs.get(infohash)
             if job is not None and (job.handle is not None or job.children or job.active is not None):
+                return True
+            if infohash in self._seed_handles:
                 return True
             return any(v.get("infohash_v1") == infohash for v in self._verified.values())
 

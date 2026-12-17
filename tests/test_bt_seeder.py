@@ -93,12 +93,19 @@ class FakeManager:
         self.seeded = []
         self.removed = []
         self.prepared = None  # (infohash, -1) or raising
+        # P1-2 fakes: infohashes with live engine state (fetch job/child,
+        # seed handle, verified manifest) and the add_seed_torrent result.
+        self.live_state: set = set()
+        self.add_seed_result = 0
 
     def is_available(self):
         return self._available
 
     def torrents_dir(self, infohash):
         return os.path.join(self.bt_data_path, "torrents", infohash)
+
+    def infohash_has_live_state(self, infohash):
+        return infohash in self.live_state
 
     def _prepare_torrent(self, listing, torrent_bytes, ctx):
         if self.prepared is None:
@@ -107,7 +114,7 @@ class FakeManager:
 
     async def add_seed_torrent(self, infohash, torrent_bytes, listing):
         self.seeded.append(infohash)
-        return 0
+        return self.add_seed_result
 
     async def remove_seed_torrent(self, infohash, cleanup):
         self.removed.append((infohash, cleanup))
@@ -322,6 +329,111 @@ async def test_maybe_seed_single_file_adds_seed_and_state(tmp_path):
     # State persisted.
     data = json.loads(Path(seeder.state_path).read_text())
     assert data["seeds"]["1" * 40]["origin"] == "hf"
+
+
+# ---------------------------------------------------------------------------
+# P1-2: failure paths must never delete live/shared BT data
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_failure_preserves_data_when_fetch_active(tmp_path):
+    """P1-2: shard 2 mid-fetch (live engine state) + shard 1 complete in
+    cache: a failed seed attempt must not delete partial/verified siblings."""
+    payload = b"hello world payload"
+    ctx = _materialize_ctx(tmp_path, payload, SHA, file_path="model.bin")
+    manager = FakeManager(tmp_path)
+    manager.prepared = ("1" * 40, -1, None)
+    manager.live_state = {"1" * 40}  # fetch job active for this infohash
+    seeder = _seeder(manager)
+    root = "org--repo@abc123def4"
+    seeder._torrent_paths = lambda engine, tb: (
+        [(root + "/model.bin", len(payload), 0), (root + "/missing.bin", 5, 0)],
+        manager.torrents_dir("1" * 40),
+        root,
+    )
+    base = Path(manager.torrents_dir("1" * 40)) / root
+    base.mkdir(parents=True)
+    (base / "keep.bin").write_bytes(b"partial-fetch-data")
+    seeded = await seeder._maybe_seed(make_listing(), b"t", [ctx], seed_ratio=1)
+    assert seeded is False
+    assert manager.seeded == []
+    # Live sibling data preserved; even this attempt's file is kept.
+    assert (base / "keep.bin").read_bytes() == b"partial-fetch-data"
+    assert (base / "model.bin").exists()
+
+
+@pytest.mark.asyncio
+async def test_already_seeding_deferral_preserves_files(tmp_path):
+    """P1-2: engine defers the seed (already seeding) after materialization:
+    the materialized files must survive."""
+    payload = b"hello world payload"
+    ctx = _materialize_ctx(tmp_path, payload, SHA, file_path="model.bin")
+    manager = FakeManager(tmp_path)
+    manager.prepared = ("1" * 40, -1, None)
+    manager.live_state = {"1" * 40}  # seed handle already active
+    manager.add_seed_result = None   # engine defers: already seeding
+    seeder = _seeder(manager)
+    seeder._torrent_paths = lambda engine, tb: (
+        [("model.bin", len(payload), 0)],
+        manager.torrents_dir("1" * 40),
+        "model.bin",
+    )
+    seeded = await seeder._maybe_seed(make_listing(), b"t", [ctx], seed_ratio=1)
+    assert seeded is False
+    assert manager.seeded == ["1" * 40]  # add was attempted
+    assert (Path(manager.torrents_dir("1" * 40)) / "model.bin").read_bytes() == payload
+    assert seeder._state == {}
+
+
+@pytest.mark.asyncio
+async def test_materialization_failure_removes_only_created(tmp_path):
+    """P1-2: true materialization failure with no engine state removes only
+    this attempt's files; pre-existing data and staging temps are handled."""
+    payload = b"hello world payload"
+    ctx_ok = _materialize_ctx(tmp_path, payload, SHA, file_path="model.bin")
+    ctx_bad = _materialize_ctx(tmp_path, payload, "0" * 64, file_path="bad.bin")  # sha mismatch
+    manager = FakeManager(tmp_path)
+    manager.prepared = ("1" * 40, -1, None)
+    seeder = _seeder(manager)
+    root = "org--repo@abc123def4"
+    seeder._torrent_paths = lambda engine, tb: (
+        [(root + "/model.bin", len(payload), 0), (root + "/bad.bin", len(payload), 0)],
+        manager.torrents_dir("1" * 40),
+        root,
+    )
+    base = Path(manager.torrents_dir("1" * 40)) / root
+    base.mkdir(parents=True)
+    (base / "pre.bin").write_bytes(b"pre-existing")
+    seeded = await seeder._maybe_seed(make_listing(), b"t", [ctx_ok, ctx_bad], seed_ratio=1)
+    assert seeded is False
+    # Only this attempt's file removed; pre-existing data and its dirs intact.
+    assert not (base / "model.bin").exists()
+    assert (base / "pre.bin").read_bytes() == b"pre-existing"
+    assert list(base.glob("*.staging.*")) == []
+
+
+@pytest.mark.asyncio
+async def test_verified_manifest_state_preserves_verified_files(tmp_path):
+    """P1-2: verified manifest state for the infohash preserves verified
+    sibling files through a failed seed attempt."""
+    payload = b"hello world payload"
+    ctx = _materialize_ctx(tmp_path, payload, SHA, file_path="model.bin")
+    manager = FakeManager(tmp_path)
+    manager.prepared = ("1" * 40, -1, None)
+    manager.live_state = {"1" * 40}  # verified manifest exists for infohash
+    seeder = _seeder(manager)
+    root = "org--repo@abc123def4"
+    seeder._torrent_paths = lambda engine, tb: (
+        [(root + "/model.bin", len(payload), 0), (root + "/missing.bin", 5, 0)],
+        manager.torrents_dir("1" * 40),
+        root,
+    )
+    base = Path(manager.torrents_dir("1" * 40)) / root
+    base.mkdir(parents=True)
+    (base / "verified.bin").write_bytes(b"verified-swarm-copy")
+    seeded = await seeder._maybe_seed(make_listing(), b"t", [ctx], seed_ratio=1)
+    assert seeded is False
+    assert (base / "verified.bin").read_bytes() == b"verified-swarm-copy"
 
 
 @pytest.mark.asyncio
