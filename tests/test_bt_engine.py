@@ -291,30 +291,22 @@ def test_start_use_bt_true_ratio_zero_still_starts(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
-def test_start_invalid_ratio_warns_but_bt_stays_idle(tmp_path, monkeypatch):
-    """P1-4 ordering + P1-8c: env is parsed (invalid BT_SEED_RATIO warns on
-    PR1) before the default-off idle gate; no resources are created either
-    way. PR2 makes the ratio strict and fails startup instead."""
+def test_start_invalid_ratio_fails_even_when_bt_disabled(tmp_path, monkeypatch):
+    """P1-4 ordering + P1-8c: env validation is strict on PR2, so an invalid
+    BT_SEED_RATIO must fail startup even when BT would stay idle
+    (USE_BT=false) -- before the default-off gate and before any resource."""
     monkeypatch.setenv("USE_BT", "false")
     monkeypatch.setenv("BT_SEED_RATIO", "garbage")
-    import olah.bt.settings as bt_settings
-
-    warnings_seen = []
-    monkeypatch.setattr(bt_settings, "logger", SimpleNamespace(warning=warnings_seen.append))
     monkeypatch.setattr(bt_engine, "libtorrent_available", lambda: True)
     monkeypatch.setattr(BtManager, "_session_main", _fake_session_main)
     manager = make_manager(tmp_path)
 
     async def run():
-        await manager.start()
-        try:
-            assert any("BT_SEED_RATIO" in w for w in warnings_seen)
-            assert manager.unavailable_reason() == "disabled"
-            assert manager._started is False
-            assert manager._thread is None
-            assert not (tmp_path / "bt-data").exists()
-        finally:
-            await manager.shutdown()
+        with pytest.raises(ValueError, match="BT_SEED_RATIO"):
+            await manager.start()
+        assert not (tmp_path / "bt-data").exists()
+        assert manager._started is False
+        assert manager._thread is None
 
     asyncio.run(run())
 

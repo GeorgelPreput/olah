@@ -251,9 +251,9 @@ class BtManager:
         registry, heartbeat, owner lock, session/listen port/DHT, seeder, and
         no grace sleep; enabling later runs the same path lazily.
         """
-        # Env validation first: a typo in USE_BT must fail startup before any
-        # directory, worker file, lock or thread exists (BT_SEED_RATIO follows
-        # validate_startup_env's PR1 warn-only policy).
+        # Env validation first: a typo in USE_BT or BT_SEED_RATIO must fail
+        # startup before any directory, worker file, lock or thread exists
+        # (PR2: the seed ratio is validated strictly).
         from olah.bt.settings import parse_use_bt_env, validate_startup_env
 
         validate_startup_env(strict_seed_ratio=True)  # PR2: seed ratio enforced
