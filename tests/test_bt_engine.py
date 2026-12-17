@@ -1307,6 +1307,11 @@ class _FakeSession:
 class _FakeLt:
     @staticmethod
     def write_resume_data(params):
+        # Real libtorrent returns a dict-like entry, not bytes (2.1.3).
+        return {b"name": b"resume-entry"}
+
+    @staticmethod
+    def write_resume_data_buf(params):
         return b"resume-bytes"
 
 
@@ -1358,6 +1363,41 @@ def test_alert_chain_advances_fetching_to_removed(tmp_path):
     # torrent_removed after the explicit removal: no crash, stays cleared.
     manager._on_torrent_removed(_FakeHandle("a" * 40))
     assert job.handle is None
+
+
+def test_on_resume_data_serializes_real_libtorrent_params(tmp_path):
+    # Regression: libtorrent 2.x write_resume_data returns a dict-like entry;
+    # bytes(entry) raised TypeError and killed resume persistence.
+    pytest.importorskip("libtorrent")
+    import libtorrent as lt
+
+    manager = make_manager(tmp_path)
+    job = make_fetch_job(manager)
+    job.state = TorrentJobState.SAVING_RESUME
+    finalized = []
+    manager._finalize_child = lambda j: finalized.append(j)
+    session = _FakeSession()
+    job.handle = _FakeHandle("a" * 40)
+
+    # Real add_torrent_params from a real torrent_info, like alert.params.
+    info = {
+        b"name": b"f.bin",
+        b"piece length": 16384,
+        b"length": 16384,
+        b"pieces": hashlib.sha1(b"x" * 16384).digest(),
+    }
+    tor = {b"announce": b"http://tracker.invalid/ann", b"info": info}
+    params = lt.add_torrent_params()
+    params.ti = lt.torrent_info(lt.bencode(tor))
+
+    manager._on_resume_data(session, lt, _FakeHandle("a" * 40), params)
+
+    assert finalized == [job]
+    assert session.removed
+    data = Path(manager.resume_path(job.infohash_v1)).read_bytes()
+    assert data
+    restored = lt.read_resume_data(data)
+    assert str(restored.ti.info_hashes().v1) == str(params.ti.info_hashes().v1)
 
 
 def test_torrent_error_fails_active_child(tmp_path):

@@ -1174,7 +1174,14 @@ class BtManager:
         with self._state_lock:
             if job.state != TorrentJobState.SAVING_RESUME:
                 return
-        resume_bytes = bytes(lt.write_resume_data(params))
+        # libtorrent 2.x: write_resume_data_buf returns bencoded bytes; the
+        # entry-returning write_resume_data raises under bytes() and must be
+        # serialized with lt.bencode.
+        to_bytes = getattr(lt, "write_resume_data_buf", None)
+        if to_bytes is not None:
+            resume_bytes = bytes(to_bytes(params))
+        else:
+            resume_bytes = lt.bencode(lt.write_resume_data(params))
         with self._state_lock:
             job.resume_bytes = resume_bytes
         try:
