@@ -219,6 +219,9 @@ class PirateFaceProvider(CatalogProvider):
             items = data.get("list") if isinstance(data.get("list"), list) else None
             if items is not None:
                 return [e for e in items if isinstance(e, dict)]
+            # Live PF returns a bare single-object listing; gated/error dicts
+            # are still dropped later by _entry_to_listing.
+            return [data]
         return []
 
     async def resolve(self, client: httpx.AsyncClient, ctx: BtFileContext) -> Optional[TorrentListing]:

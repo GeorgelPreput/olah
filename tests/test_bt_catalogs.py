@@ -143,6 +143,121 @@ async def test_pirateface_quant_fallback(tmp_path):
     assert listing.infohash_v1 == "2" * 40
 
 
+PF_LIVE_IH = "0c94" + "a" * 36
+
+
+def _pf_live_entry(**overrides):
+    """Bare single-dict response shape observed live from PF /api/torrents?repo=."""
+    entry = {
+        "repoId": "unsloth/Qwen3-0.6B-GGUF",
+        "revision": COMMIT,
+        "source": "community",
+        "status": "approved",
+        "servedSpec": "v1.0",
+        "seeders": 1,
+        "seedersBySpec": {"v1.0": 1, "v1.1": 0},
+        "leechers": 0,
+        "files": [{"path": "Qwen3-0.6B-Q4_K_M.gguf", "sha256": SHA}],
+        "hf": True,
+        "quant": "Q4_K_M",
+        "quants": [{"quant": "Q4_K_M", "revision": COMMIT, "files": [{"path": "Qwen3-0.6B-Q4_K_M.gguf", "sha256": SHA}]}],
+        "signatures": [],
+        "infohash": PF_LIVE_IH,
+        "magnet": "magnet:?xt=urn:btih:" + PF_LIVE_IH
+        + "&xt=urn:btmh:1220" + "b" * 64
+        + "&tr=udp%3A%2F%2Ftracker.example%3A1337%2Fannounce"
+        + "&ws=https%3A%2F%2Fpirateface.co%2Fws%2F",
+        "torrent": "/api/torrents/" + PF_LIVE_IH + ".torrent",
+    }
+    entry.update(overrides)
+    return entry
+
+
+@pytest.mark.asyncio
+async def test_pirateface_bare_dict_response_resolves_and_fetches(tmp_path):
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if ".torrent" in url:
+            return httpx.Response(200, content=b"LIVETORRENT")
+        assert request.headers["user-agent"].startswith("pirateface/")
+        return httpx.Response(200, json=_pf_live_entry())
+
+    provider = PirateFaceProvider(60, 60, str(tmp_path / "cat"))
+    ctx = make_ctx(repo_id="unsloth/Qwen3-0.6B-GGUF", path="Qwen3-0.6B-Q4_K_M.gguf")
+    listing = await provider.resolve(pf_client(handler), ctx)
+    assert listing is not None
+    assert listing.infohash_v1 == PF_LIVE_IH
+    assert listing.torrent_url == "https://pirateface.co/api/torrents/" + PF_LIVE_IH + ".torrent"
+    assert listing.files[0].sha256 == SHA
+    data = await provider.fetch_torrent_bytes(pf_client(handler), listing)
+    assert data == b"LIVETORRENT"
+
+
+@pytest.mark.asyncio
+async def test_pirateface_bare_dict_gated_skipped(tmp_path):
+    def handler(request):
+        # Gated bare dict: terms/error, no infohash/magnet/torrent.
+        return httpx.Response(200, json={"repoId": "org/gated", "terms": "accept required", "error": "gated"})
+
+    provider = PirateFaceProvider(60, 60, str(tmp_path / "cat"))
+    assert await provider.resolve(pf_client(handler), make_ctx()) is None
+
+
+@pytest.mark.asyncio
+async def test_pirateface_resolve_repo_bare_dict(tmp_path):
+    def handler(request):
+        return httpx.Response(200, json=_pf_live_entry())
+
+    provider = PirateFaceProvider(60, 60, str(tmp_path / "cat"))
+    listings = await provider.resolve_repo(pf_client(handler), "models", "unsloth/Qwen3-0.6B-GGUF", COMMIT)
+    assert len(listings) == 1
+    assert listings[0].infohash_v1 == PF_LIVE_IH
+    assert listings[0].revision == COMMIT
+
+
+@pytest.mark.asyncio
+async def test_pirateface_wrapper_list_response(tmp_path):
+    def handler(request):
+        return httpx.Response(200, json={"list": [_pf_entry()]})
+
+    provider = PirateFaceProvider(60, 60, str(tmp_path / "cat"))
+    listing = await provider.resolve(pf_client(handler), make_ctx())
+    assert listing is not None and listing.infohash_v1 == "1" * 40
+
+
+@pytest.mark.asyncio
+async def test_pirateface_bare_dict_quant_lookup(tmp_path):
+    # Bare-dict parent whose top-level files do not match the request; the
+    # quant-specific fetch (also a bare dict) carries the matching entry.
+    def handler(request):
+        url = str(request.url)
+        if "quant=" in url:
+            return httpx.Response(200, json=_pf_entry(infohash="2" * 40, torrent="/api/torrents/" + "2" * 40 + ".torrent"))
+        return httpx.Response(200, json={"revision": COMMIT, "infohash": "1" * 40, "magnet": "magnet:?xt=urn:btih:" + "1" * 40, "quants": [{"quant": "q4"}]})
+
+    provider = PirateFaceProvider(60, 60, str(tmp_path / "cat"))
+    listing = await provider.resolve(pf_client(handler), make_ctx())
+    assert listing is not None and listing.infohash_v1 == "2" * 40
+
+
+@pytest.mark.asyncio
+async def test_pirateface_non_dict_json_skipped(tmp_path):
+    def handler(request):
+        return httpx.Response(200, json="unexpected scalar")
+
+    provider = PirateFaceProvider(60, 60, str(tmp_path / "cat"))
+    assert await provider.resolve(pf_client(handler), make_ctx()) is None
+
+
+@pytest.mark.asyncio
+async def test_pirateface_list_with_non_dict_entries_skipped(tmp_path):
+    def handler(request):
+        return httpx.Response(200, json=["nope", 5, None])
+
+    provider = PirateFaceProvider(60, 60, str(tmp_path / "cat"))
+    assert await provider.resolve(pf_client(handler), make_ctx()) is None
+
+
 @pytest.mark.asyncio
 async def test_torrent_fetch_https_and_host_allowlist(tmp_path):
     from olah.bt.models import TorrentFile, TorrentListing
