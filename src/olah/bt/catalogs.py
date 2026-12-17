@@ -275,11 +275,9 @@ class OpenFaceProvider(CatalogProvider):
         api_type = self._repo_type_api(repo_type)
         if api_type is None:
             return None
-        if "/" in repo_id:
-            org, repo = repo_id.split("/", 1)
-        else:
-            org, repo = "", repo_id
-        url = f"{OPENFACE_BASE}/api/v1/repos/{api_type}/{org}/{repo}"
+        # Router accepts /api/v1/repos/{type}/{org}/{repo} (namespaced) or
+        # /api/v1/repos/{type}/{repo} (canonical); never an empty org segment.
+        url = f"{OPENFACE_BASE}/api/v1/repos/{api_type}/{repo_id}"
         if subset:
             url += f"?subset={quote(subset, safe='')}"
         data = await self._get_json(client, url, {})
@@ -376,13 +374,10 @@ class OpenFaceProvider(CatalogProvider):
         infohash_v2 = manifest.get("infohash_v2") or manifest.get("btih_v2")
         repo_id = manifest.get("repo") or manifest.get("repoId") or ""
         api_type = self._repo_type_api(repo_type) or "model"
-        org_repo = f"{org_repo_part(repo_id)}/torrent"
-        primary = f"{OPENFACE_BASE}/api/v1/repos/{api_type}/{org_repo}"
+        primary = f"{OPENFACE_BASE}/api/v1/repos/{api_type}/{repo_id}/torrent"
         if subset:
             primary += f"?subset={quote(subset, safe='')}"
         torrent_url = primary
-        if isinstance(infohash_v2, str) and infohash_v2:
-            torrent_url = primary
         listing = TorrentListing(
             source=self.name,
             repo_type=repo_type,
@@ -463,13 +458,6 @@ _PROVIDER_CLASSES = {
     PirateFaceProvider.name: PirateFaceProvider,
     OpenFaceProvider.name: OpenFaceProvider,
 }
-
-
-def org_repo_part(repo_id: str) -> str:
-    # /api/v1/repos/{type}/{org}/{repo}: canonical single-segment ids use "_".
-    if "/" in repo_id:
-        return repo_id
-    return f"_/{repo_id}"
 
 
 def _magnet_trackers(magnet: str) -> List[str]:

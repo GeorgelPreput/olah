@@ -38,10 +38,14 @@ SHA = "f" * 64
 
 
 def make_ctx(repo_id="org/repo", sha=SHA, size=1000, path="model.safetensors"):
+    if "/" in repo_id:
+        org, repo = repo_id.split("/", 1)
+    else:
+        org, repo = None, repo_id
     return BtFileContext(
         repo_type="models",
-        org="org",
-        repo="repo",
+        org=org,
+        repo=repo,
         commit=COMMIT,
         file_path=path,
         file_size=size,
@@ -190,6 +194,93 @@ async def test_openface_primary_repo_route(tmp_path):
     assert listing is not None
     assert listing.infohash_v1 == "3" * 40
     assert listing.torrent_url == "https://openface.co/api/v1/repos/model/org/repo/torrent"
+
+
+@pytest.mark.asyncio
+async def test_openface_canonical_repo_urls(tmp_path):
+    # Canonical single-segment repos (e.g. gpt2) use /api/v1/repos/{type}/{repo}:
+    # no empty org segment (double slash), no "_" placeholder.
+    manifest = {
+        "repo": "gpt2",
+        "revision": COMMIT,
+        "magnet_uri": "magnet:?xt=urn:btih:" + "5" * 40,
+        "infohash": "5" * 40,
+        "files": [{"path": "model.safetensors", "sha256": SHA, "size": 1000}],
+    }
+    requests = []
+
+    def handler(request):
+        requests.append(str(request.url))
+        return httpx.Response(200, json=manifest)
+
+    provider = OpenFaceProvider(60, 60, str(tmp_path / "cat"))
+    listing = await provider.resolve(of_client(handler), make_ctx(repo_id="gpt2"))
+    assert requests[0] == "https://openface.co/api/v1/repos/model/gpt2"
+    assert listing is not None
+    assert listing.torrent_url == "https://openface.co/api/v1/repos/model/gpt2/torrent"
+
+
+@pytest.mark.asyncio
+async def test_openface_canonical_repo_snapshot_fallback(tmp_path):
+    snapshot_line = json.dumps(
+        {
+            "repo": "gpt2",
+            "revision": COMMIT,
+            "magnet_uri": "magnet:?xt=urn:btih:" + "6" * 40,
+            "infohash": "6" * 40,
+            "files": [{"path": "model.safetensors", "sha256": SHA, "size": 1000}],
+        }
+    )
+
+    def handler(request):
+        if "snapshot/catalog.jsonl" in str(request.url):
+            return httpx.Response(200, text=snapshot_line + "\n")
+        return httpx.Response(404, json={})
+
+    provider = OpenFaceProvider(60, 60, str(tmp_path / "cat"))
+    listing = await provider.resolve(of_client(handler), make_ctx(repo_id="gpt2"))
+    assert listing is not None
+    assert listing.torrent_url == "https://openface.co/api/v1/repos/model/gpt2/torrent"
+
+
+def test_openface_torrent_urls_subset_and_repo_shapes(tmp_path):
+    provider = OpenFaceProvider(60, 60, str(tmp_path / "cat"))
+    manifest = {
+        "revision": COMMIT,
+        "magnet_uri": "magnet:?xt=urn:btih:" + "7" * 40,
+        "infohash": "7" * 40,
+    }
+    # Namespaced repo, subset query preserved on the per-repo torrent route.
+    listing = provider._manifest_to_listing("models", {**manifest, "repo": "org/repo"}, "q4")
+    assert listing.torrent_url == "https://openface.co/api/v1/repos/model/org/repo/torrent?subset=q4"
+    # Canonical single-segment repo: no double slash, no "_" placeholder.
+    listing = provider._manifest_to_listing("models", {**manifest, "repo": "gpt2"}, None)
+    assert listing.torrent_url == "https://openface.co/api/v1/repos/model/gpt2/torrent"
+    listing = provider._manifest_to_listing("models", {**manifest, "repo": "gpt2"}, "q4")
+    assert listing.torrent_url == "https://openface.co/api/v1/repos/model/gpt2/torrent?subset=q4"
+
+
+@pytest.mark.asyncio
+async def test_openface_namespaced_subset_query(tmp_path):
+    manifest = {
+        "repo": "org/repo",
+        "revision": COMMIT,
+        "magnet_uri": "magnet:?xt=urn:btih:" + "8" * 40,
+        "infohash": "8" * 40,
+        "subsets": ["q4"],
+        "files": [{"path": "model.safetensors", "sha256": SHA, "size": 1000}],
+    }
+    requests = []
+
+    def handler(request):
+        requests.append(str(request.url))
+        return httpx.Response(200, json=manifest)
+
+    provider = OpenFaceProvider(60, 60, str(tmp_path / "cat"))
+    await provider.resolve(of_client(handler), make_ctx())
+    # Repo fetch and per-subset fetch stay on the singular namespaced route.
+    assert requests[0] == "https://openface.co/api/v1/repos/model/org/repo"
+    assert "https://openface.co/api/v1/repos/model/org/repo?subset=q4" in requests
 
 
 @pytest.mark.asyncio
