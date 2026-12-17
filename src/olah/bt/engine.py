@@ -643,7 +643,9 @@ class BtManager:
         import libtorrent as lt
 
         ti = lt.torrent_info(bytes(torrent_bytes))
-        sha = str(ti.info_hash())
+        # libtorrent 2.x: info_hash() on a hybrid v1+v2 torrent is v2-derived;
+        # the v1 infohash (what listings are keyed by) is info_hashes().v1.
+        sha = str(ti.info_hashes().v1).lower()
         if listing.infohash_v1 and sha.lower() != listing.infohash_v1.lower():
             raise ValueError(f"infohash mismatch: listing {listing.infohash_v1} vs torrent {sha}")
         fs = ti.files()
@@ -1123,7 +1125,9 @@ class BtManager:
         if handle is None:
             return None
         try:
-            return str(handle.info_hash()).lower()
+            # libtorrent 2.x: info_hash() is v2-derived on hybrid torrents;
+            # jobs are keyed by the v1 infohash, which is info_hashes().v1.
+            return str(handle.info_hashes().v1).lower()
         except Exception:
             return None
 

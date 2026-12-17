@@ -859,6 +859,9 @@ class _FakeTorrentInfo:
     def info_hash(self):
         return "1" * 40
 
+    def info_hashes(self):
+        return SimpleNamespace(v1="1" * 40)
+
     def files(self):
         return self._fs
 
@@ -898,6 +901,55 @@ def test_prepare_torrent_single_file_no_strip(tmp_path, monkeypatch):
     result = manager._prepare_torrent(make_listing(), b"t", make_ctx())
 
     assert result == ("1" * 40, 0, "model.safetensors")
+
+
+# ---------------------------------------------------------------------------
+# Hybrid torrent v1 infohash (real libtorrent): libtorrent 2.x info_hash() on
+# a hybrid v1+v2 torrent is v2-derived, not the v1 infohash the listing uses.
+# ---------------------------------------------------------------------------
+
+def _real_hybrid_torrent_bytes(tmp_path):
+    # 100-byte payload matches make_ctx/make_listing sizes; deterministic.
+    lt = pytest.importorskip("libtorrent")
+    payload = tmp_path / "hybrid-payload"
+    payload.mkdir()
+    (payload / "model.safetensors").write_bytes(b"x" * 100)
+    fs = lt.file_storage()
+    lt.add_files(fs, str(payload))
+    t = lt.create_torrent(fs, piece_size=16384)
+    lt.set_piece_hashes(t, str(tmp_path))
+    return bytes(lt.bencode(t.generate()))
+
+
+def test_prepare_torrent_hybrid_accepts_v1_infohash(tmp_path):
+    torrent_bytes = _real_hybrid_torrent_bytes(tmp_path)
+    lt = pytest.importorskip("libtorrent")
+    ti = lt.torrent_info(torrent_bytes)
+    v1 = str(ti.info_hashes().v1).lower()
+    # Premise: on a hybrid torrent info_hash() is NOT the v1 infohash.
+    assert str(ti.info_hash()).lower() != v1
+    manager = make_manager(tmp_path)
+
+    result = manager._prepare_torrent(make_listing(infohash=v1), torrent_bytes, make_ctx())
+
+    assert result == (v1, 0, "hybrid-payload/model.safetensors")
+
+
+def test_prepare_torrent_hybrid_mismatch_still_rejected(tmp_path):
+    torrent_bytes = _real_hybrid_torrent_bytes(tmp_path)
+    manager = make_manager(tmp_path)
+
+    with pytest.raises(ValueError, match="infohash mismatch"):
+        manager._prepare_torrent(make_listing(infohash="0" * 40), torrent_bytes, make_ctx())
+
+
+def test_job_key_from_handle_uses_v1_infohash(tmp_path):
+    torrent_bytes = _real_hybrid_torrent_bytes(tmp_path)
+    lt = pytest.importorskip("libtorrent")
+    ti = lt.torrent_info(torrent_bytes)
+    v1 = str(ti.info_hashes().v1).lower()
+    # torrent_info duck-types the handle surface used here (info_hash/info_hashes).
+    assert BtManager._job_key_from_handle(ti) == v1
 
 
 def test_hash_child_file_uses_torrent_root_disk_path(tmp_path):
@@ -1224,6 +1276,9 @@ class _FakeHandle:
 
     def info_hash(self):
         return self._infohash
+
+    def info_hashes(self):
+        return SimpleNamespace(v1=self._infohash)
 
     def torrent_file(self):
         raise RuntimeError("no metadata")
