@@ -28,8 +28,8 @@ logger = build_logger("olah", "olah.log", logger_dir=os.environ.get("OLAH_LOG_PA
 
 router = APIRouter()
 
-# PR2 flips this to True (seed ratio + slider become active).
-_SEED_RATIO_ENABLED = False
+# PR2: seed ratio + slider are active.
+_SEED_RATIO_ENABLED = True
 
 
 def _bt_manager(request: Request):

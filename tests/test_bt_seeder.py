@@ -1,0 +1,352 @@
+# coding=utf-8
+# Copyright 2024 XiaHan
+#
+# Use of this source code is governed by an MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT.
+
+"""Seeding tests: scanner layout, completeness, zero-byte, materialization
+with SHA streaming, complete-torrent-only rule, state persistence, budget.
+
+Deterministic: the engine-facing calls are faked; OlahCache (no libtorrent)
+provides the real cache behavior.
+"""
+
+import hashlib
+import json
+import os
+import sys
+import zlib
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+from olah.bt.seeder import Seeder, _cache_complete  # noqa: E402
+from olah.cache.olah_cache import OlahCache  # noqa: E402
+from olah.configs import OlahConfig  # noqa: E402
+from olah.bt.models import BtFileContext, TorrentFile, TorrentListing  # noqa: E402
+
+COMMIT = "a" * 40
+SHA = hashlib.sha256(b"hello world payload").hexdigest()
+BLOCK = 512
+CHUNK = 256
+
+
+def _write_complete_cache(cache_dir: str, payload: bytes, sha: str) -> None:
+    """A fully cached entry: meta.bin (with etag=sha) + every block present."""
+    os.makedirs(cache_dir, exist_ok=True)
+    cache = OlahCache(
+        cache_dir,
+        file_size=len(payload),
+        block_size=BLOCK,
+        chunk_size=CHUNK,
+        expected_etag=sha,
+    )
+    try:
+        n = cache._get_block_number()
+        for blk in range(n):
+            start = blk * BLOCK
+            real = payload[start:start + BLOCK]
+            _write_block_sync(cache, blk, real)
+    finally:
+        cache.close()
+
+
+def _write_block_sync(cache, blk, real_payload):
+    """Synchronously publish one uncompressed block (fixture helper).
+
+    Mirrors OlahCache.write_block for algo=0: the block file holds the real
+    (unpadded) payload and chunks.crc holds per-chunk CRC32s.
+    """
+    real_len = cache._block_real_len(blk)
+    payload = real_payload[:real_len]
+    crcs = [
+        zlib.crc32(payload[off:off + length]) & 0xFFFFFFFF
+        for off, length in cache._iter_chunk_spans(blk, real_len)
+    ]
+    with open(cache.get_block_path(blk), "wb") as f:
+        f.write(payload)
+    cache._write_chunk_crcs(blk, crcs)
+
+
+class FakeManager:
+    def __init__(self, tmp_path, use_bt=True, seed_ratio=1):
+        config = OlahConfig()
+        config.repos_path = str(tmp_path / "repos")
+        config.bt_data_path = str(tmp_path / "bt-data")
+        config.offline = False
+        config.bt_max_size = None
+        config.bt_sources = "pirateface"
+        self._config = config
+        self.bt_data_path = str(tmp_path / "bt-data")
+        self.settings = SimpleNamespace(effective=lambda: (use_bt, seed_ratio, {}))
+        self._available = True
+        self.seeded = []
+        self.removed = []
+        self.prepared = None  # (infohash, -1) or raising
+
+    def is_available(self):
+        return self._available
+
+    def torrents_dir(self, infohash):
+        return os.path.join(self.bt_data_path, "torrents", infohash)
+
+    def _prepare_torrent(self, listing, torrent_bytes, ctx):
+        if self.prepared is None:
+            raise ValueError("rejected")
+        return self.prepared
+
+    async def add_seed_torrent(self, infohash, torrent_bytes, listing):
+        self.seeded.append(infohash)
+        return 0
+
+    async def remove_seed_torrent(self, infohash, cleanup):
+        self.removed.append((infohash, cleanup))
+        return infohash in self.seeded
+
+
+def make_listing(infohash="1" * 40, files=None):
+    return TorrentListing(
+        source="pirateface", repo_type="models", repo_id="org/repo", revision=COMMIT,
+        infohash_v1=infohash,
+        magnet="magnet:?xt=urn:btih:" + infohash,
+        torrent_url="https://pirateface.co/api/torrents/" + infohash + ".torrent",
+        files=files or [TorrentFile(path="model.bin", size=len(b"hello world payload"), sha256=SHA)],
+    )
+
+
+def _seeder(manager):
+    s = Seeder(manager)
+    return s
+
+
+# ---------------------------------------------------------------------------
+# Scanner
+# ---------------------------------------------------------------------------
+
+def test_scanner_namespaced_and_canonical(tmp_path):
+    payload = b"hello world payload"
+    # Namespaced org/repo.
+    cache_dir = tmp_path / "repos" / "files" / "models" / "org" / "repo" / "resolve" / COMMIT / "model.bin"
+    _write_complete_cache(str(cache_dir), payload, SHA)
+    # Canonical single-segment repo.
+    cache_dir2 = tmp_path / "repos" / "files" / "models" / "bert-base" / "resolve" / COMMIT / "config.json"
+    _write_complete_cache(str(cache_dir2), b"{}", hashlib.sha256(b"{}").hexdigest())
+
+    manager = FakeManager(tmp_path)
+    seeder = _seeder(manager)
+    grouped = seeder._collect_candidates()
+    keys = {(k[0], k[1], k[2]) for k in grouped}
+    assert ("models", "org/repo", COMMIT) in keys
+    assert ("models", "bert-base", COMMIT) in keys
+    ctxs = grouped[("models", "org/repo", COMMIT)]
+    assert ctxs[0].file_path == "model.bin"
+    assert ctxs[0].file_size == len(payload)
+    assert ctxs[0].expected_sha256 == SHA
+
+
+def test_zero_byte_cache_counts_complete(tmp_path):
+    cache_dir = tmp_path / "repos" / "files" / "models" / "org" / "repo" / "resolve" / COMMIT / "empty.bin"
+    _write_complete_cache(str(cache_dir), b"", hashlib.sha256(b"").hexdigest())
+    size, complete = _cache_complete(str(cache_dir))
+    assert size == 0
+    assert complete is True
+
+
+def test_incomplete_cache_not_candidate(tmp_path):
+    cache_dir = tmp_path / "repos" / "files" / "models" / "org" / "repo" / "resolve" / COMMIT / "big.bin"
+    # 2 blocks but only the first written.
+    os.makedirs(cache_dir, exist_ok=True)
+    cache = OlahCache(str(cache_dir), file_size=1000, block_size=BLOCK, chunk_size=CHUNK)
+    try:
+        import asyncio
+
+        asyncio.run(cache.write_block(0, b"\x01" * BLOCK))
+    finally:
+        cache.close()
+    size, complete = _cache_complete(str(cache_dir))
+    assert size == 1000
+    assert complete is False
+
+
+def test_non_40hex_commit_skipped(tmp_path):
+    cache_dir = tmp_path / "repos" / "files" / "models" / "org" / "repo" / "resolve" / "HEAD" / "x.bin"
+    _write_complete_cache(str(cache_dir), b"x", hashlib.sha256(b"x").hexdigest())
+    manager = FakeManager(tmp_path)
+    grouped = _seeder(manager)._collect_candidates()
+    assert grouped == {}
+
+
+# ---------------------------------------------------------------------------
+# Materialization
+# ---------------------------------------------------------------------------
+
+def _materialize_ctx(tmp_path, payload, sha, file_path="model.bin"):
+    _write_complete_cache(
+        str(tmp_path / "repos" / "files" / "models" / "org" / "repo" / "resolve" / COMMIT / file_path),
+        payload,
+        sha,
+    )
+    return BtFileContext(
+        repo_type="models", org="org", repo="repo", commit=COMMIT,
+        file_path=file_path, file_size=len(payload), expected_sha256=sha,
+    )
+
+
+def test_materialize_streams_sha_and_writes_file(tmp_path):
+    payload = b"hello world payload"
+    ctx = _materialize_ctx(tmp_path, payload, SHA)
+    manager = FakeManager(tmp_path)
+    seeder = _seeder(manager)
+    infohash = "1" * 40
+    ok = seeder._materialize_from_cache(ctx, infohash, "model.bin", len(payload))
+    assert ok is True
+    out = Path(manager.torrents_dir(infohash)) / "model.bin"
+    assert out.read_bytes() == payload
+    # Idempotent: second call short-circuits on size match.
+    assert seeder._materialize_from_cache(ctx, infohash, "model.bin", len(payload)) is True
+
+
+def test_materialize_sha_mismatch_discards(tmp_path):
+    payload = b"hello world payload"
+    wrong_sha = "0" * 64
+    ctx = _materialize_ctx(tmp_path, payload, wrong_sha)  # meta etag carries wrong sha? no:
+    # _materialize_ctx wrote the cache with etag=wrong_sha so the scanner path
+    # is consistent; materialization must compare CONTENT sha (payload) and
+    # reject since content != wrong_sha.
+    manager = FakeManager(tmp_path)
+    seeder = _seeder(manager)
+    ok = seeder._materialize_from_cache(ctx, "2" * 40, "model.bin", len(payload))
+    assert ok is False
+    # No staging file left behind.
+    leftover = list(Path(manager.torrents_dir("2" * 40)).glob("*.staging.*"))
+    assert leftover == []
+
+
+def test_materialize_zero_byte(tmp_path):
+    empty_sha = hashlib.sha256(b"").hexdigest()
+    ctx = _materialize_ctx(tmp_path, b"", empty_sha, file_path="empty.bin")
+    manager = FakeManager(tmp_path)
+    seeder = _seeder(manager)
+    ok = seeder._materialize_from_cache(ctx, "3" * 40, "empty.bin", 0)
+    assert ok is True
+    out = Path(manager.torrents_dir("3" * 40)) / "empty.bin"
+    assert out.exists() and out.read_bytes() == b""
+
+
+# ---------------------------------------------------------------------------
+# Complete-torrent-only + state
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_maybe_seed_requires_every_file(tmp_path):
+    payload = b"hello world payload"
+    ctx = _materialize_ctx(tmp_path, payload, SHA, file_path="model.bin")
+    manager = FakeManager(tmp_path)
+    manager.prepared = ("1" * 40, -1)
+    seeder = _seeder(manager)
+    listing = make_listing(files=[
+        TorrentFile(path="model.bin", size=len(payload), sha256=SHA),
+        TorrentFile(path="other.bin", size=5, sha256="e" * 64),  # missing on disk
+    ])
+    # Engine enforces path validation; simulate torrent entries via the fake:
+    # _maybe_seed walks listing entries through engine._prepare_torrent only
+    # for the gate, then checks each listed file exists/materializes.
+    seeded = await seeder._maybe_seed(listing, b"t", [ctx], seed_ratio=1)
+    assert seeded is False
+    assert manager.seeded == []
+
+
+@pytest.mark.asyncio
+async def test_maybe_seed_single_file_adds_seed_and_state(tmp_path):
+    payload = b"hello world payload"
+    ctx = _materialize_ctx(tmp_path, payload, SHA, file_path="model.bin")
+    manager = FakeManager(tmp_path)
+    manager.prepared = ("1" * 40, -1)
+    seeder = _seeder(manager)
+    # Patch the torrent parser (real one needs libtorrent): the torrent has
+    # exactly one non-pad file, model.bin.
+    seeder._torrent_paths = lambda engine, tb: (
+        [("model.bin", len(payload), 0)],
+        manager.torrents_dir("1" * 40),
+    )
+    listing = make_listing()
+    # The torrent's single file is materialized from the complete cache.
+    seeded = await seeder._maybe_seed(listing, b"t", [ctx], seed_ratio=1)
+    assert seeded is True
+    assert manager.seeded == ["1" * 40]
+    assert seeder._state["1" * 40]["origin"] == "hf"
+    assert "upload_at_seed_start" in seeder._state["1" * 40]
+    # State persisted.
+    data = json.loads(Path(seeder.state_path).read_text())
+    assert data["seeds"]["1" * 40]["origin"] == "hf"
+
+
+@pytest.mark.asyncio
+async def test_stop_all_and_settings_off(tmp_path):
+    manager = FakeManager(tmp_path)
+    manager.seeded = ["1" * 40]
+    seeder = _seeder(manager)
+    seeder._state = {"1" * 40: {"origin": "hf", "upload_at_seed_start": 0}}
+    await seeder.stop_all_seeds(cleanup=False)
+    assert manager.removed == [("1" * 40, False)]
+    assert seeder._state == {}
+
+
+@pytest.mark.asyncio
+async def test_on_settings_changed_stops_when_off(tmp_path):
+    manager = FakeManager(tmp_path, use_bt=False)
+    manager.seeded = ["1" * 40]
+    seeder = _seeder(manager)
+    seeder._state = {"1" * 40: {"origin": "hf", "upload_at_seed_start": 0}}
+    await seeder.on_settings_changed()
+    assert manager.removed == [("1" * 40, False)]
+
+
+@pytest.mark.asyncio
+async def test_budget_evicts_oldest_seeds_first(tmp_path):
+    manager = FakeManager(tmp_path)
+    manager._config.bt_max_size = 1  # force over-budget
+    manager.seeded = ["1" * 40, "2" * 40]
+    # Over budget from the start: an empty bt-data dir would be 0 bytes.
+    os.makedirs(manager.bt_data_path, exist_ok=True)
+    (Path(manager.bt_data_path) / "blob.bin").write_bytes(b"0" * 16)
+    seeder = _seeder(manager)
+    seeder._state = {
+        "1" * 40: {"origin": "hf", "upload_at_seed_start": 0},
+        "2" * 40: {"origin": "hf", "upload_at_seed_start": 0},
+    }
+    ok = await seeder._budget_ok()
+    # Both seeds evicted (fake always "removes") but size never drops below
+    # the impossible budget -> False after exhausting candidates.
+    assert ok is False
+    assert len(manager.removed) == 2
+    assert seeder._state == {}
+
+
+def test_forget_removes_state_entry(tmp_path):
+    manager = FakeManager(tmp_path)
+    seeder = _seeder(manager)
+    seeder._state = {"1" * 40: {"origin": "hf", "upload_at_seed_start": 7}}
+    seeder.forget("1" * 40)
+    assert seeder._state == {}
+
+
+def test_cache_eviction_never_touches_bt_dir(tmp_path):
+    """Eviction scans repos_path only; the BT dir is disjoint by config."""
+    manager = FakeManager(tmp_path)
+    from olah.bt.engine import BtManager
+
+    BtManager.validate_paths(manager._config)  # would raise if nested
+    (tmp_path / "bt-data" / "torrents").mkdir(parents=True)
+    (tmp_path / "bt-data" / "torrents" / "keep.bin").write_bytes(b"x")
+    from olah.utils.disk_utils import evict_cache_to_limit
+
+    evict_cache_to_limit(manager._config.repos_path, 0, "LRU")
+    assert (tmp_path / "bt-data" / "torrents" / "keep.bin").exists()
