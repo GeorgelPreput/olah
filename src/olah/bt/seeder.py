@@ -38,7 +38,10 @@ from olah.utils.logging import build_logger
 logger = build_logger("olah", "olah.log", logger_dir=os.environ.get("OLAH_LOG_PATH", "./logs"))
 
 RESOLVE_SENTINEL = re.compile(r"^([0-9a-f]{40})$")
-SEED_STATE_VERSION = 1
+# v2 adds the listing identity (source/torrent_url/repo identity) per entry so
+# a restarted process can rehydrate seed handles without the catalog scan.
+SEED_STATE_VERSION = 2
+_LOADABLE_STATE_VERSIONS = (1, 2)
 
 
 class Seeder:
@@ -49,8 +52,13 @@ class Seeder:
         self._config = manager._config
         self._task: Optional[asyncio.Task] = None
         self._stopped = False
-        # infohash -> {"origin": "swarm"|"hf", "upload_at_seed_start": int}
+        # infohash -> {"origin": "swarm"|"hf", "upload_at_seed_start": int,
+        #              "source", "torrent_url", "repo_type", "repo_id", "revision"}
         self._state: Dict[str, Dict[str, Any]] = {}
+        # Infohashes with a live seed handle this run (seeded or rehydrated);
+        # state entries without it are stale/unrestored and must not block
+        # scanning (P1-3).
+        self._active_seeds: set = set()
         self._load_state()
 
     # ------------------------------------------------------------- state
@@ -65,7 +73,7 @@ class Seeder:
                 data = json.load(f)
         except (OSError, json.JSONDecodeError):
             return
-        if isinstance(data, dict) and data.get("version") == SEED_STATE_VERSION:
+        if isinstance(data, dict) and data.get("version") in _LOADABLE_STATE_VERSIONS:
             seeds = data.get("seeds")
             if isinstance(seeds, dict):
                 self._state = seeds
@@ -135,6 +143,11 @@ class Seeder:
         if is_offline_from_app(self._manager):
             await self.stop_all_seeds(cleanup=False)
             return
+
+        # P1-3: rehydrate persisted seed handles first, before the cache walk
+        # (whose candidates may no longer exist); only runs when seeding is
+        # enabled/available/online.
+        await self._rehydrate_state()
 
         grouped = await self._collect_candidates()
         if not grouped:
@@ -211,6 +224,102 @@ class Seeder:
                 )
         return grouped
 
+    # ------------------------------------------------------- rehydration
+
+    async def _rehydrate_state(self) -> None:
+        """P1-3: re-add seed handles for persisted entries after a restart.
+
+        Each unrestored entry is re-evaluated against disk: when the torrent
+        can be re-fetched via its persisted identity and every non-pad file
+        is still present with the exact size, the seed handle is re-added and
+        the baseline refreshed from the engine (restored resume data keeps
+        the upload counter restart-consistent, so the stored pre-restart
+        baseline is superseded, not reused). Otherwise the stale entry is
+        cleared so normal scanning can re-materialize/re-seed. Only runs
+        when seeding is enabled/available/online (scan() gates this call).
+        """
+        pending = [ih for ih in self._state if ih not in self._active_seeds]
+        if not pending:
+            return
+        providers = getattr(self._manager, "providers", None) or {}
+        import httpx
+
+        async with httpx.AsyncClient(timeout=30) as client:
+            for infohash in pending:
+                if self._stopped:
+                    return
+                entry = self._state.get(infohash)
+                if entry is None:
+                    continue
+                try:
+                    outcome = await self._rehydrate_one(infohash, entry, providers, client)
+                except Exception:
+                    logger.exception(f"BT seeding: rehydrating {infohash} failed")
+                    outcome = "stale"
+                if outcome == "stale":
+                    self._state.pop(infohash, None)
+                    self._active_seeds.discard(infohash)
+                    self._save_state()
+                # "keep": engine down / fetch work pending / already seeding;
+                # leave the entry for a later scan.
+
+    async def _rehydrate_one(self, infohash: str, entry: Dict[str, Any], providers, client) -> str:
+        """One persisted entry: 'seeded', 'keep' (retry later) or 'stale' (clear)."""
+        source = entry.get("source")
+        torrent_url = entry.get("torrent_url")
+        provider = providers.get(source) if isinstance(source, str) else None
+        if provider is None or not isinstance(torrent_url, str) or not torrent_url:
+            # v1-era entry: no persisted identity to rehydrate from; the scan
+            # path re-seeds it when its cache candidate reappears.
+            return "stale"
+        listing = TorrentListing(
+            source=source,
+            repo_type=entry.get("repo_type") or "models",
+            repo_id=entry.get("repo_id") or "",
+            revision=entry.get("revision") or "",
+            infohash_v1=infohash,
+            torrent_url=torrent_url,
+        )
+        torrent_bytes = await provider.fetch_torrent_bytes(client, listing)
+        if torrent_bytes is None:
+            return "stale"
+        engine = self._manager
+        try:
+            prepared = engine._prepare_torrent(listing, torrent_bytes, None)
+        except Exception:
+            return "stale"
+        if prepared is None or prepared[0] != infohash:
+            return "stale"
+        ti_paths = self._torrent_paths(engine, torrent_bytes)
+        if ti_paths is None:
+            return "stale"
+        entries, save_path, _root = ti_paths
+        if not self._files_intact(entries, save_path):
+            return "stale"
+        baseline = await engine.add_seed_torrent(infohash, torrent_bytes, listing)
+        if baseline is None:
+            return "keep"
+        # The engine's post-add value is the correct monitoring baseline: with
+        # restored resume data it carries the pre-restart upload count (the
+        # stored one would undercount); without resume data the counter
+        # restarts at 0 and any larger stored baseline would make the ratio
+        # negative forever.
+        self._state[infohash] = dict(entry, upload_at_seed_start=baseline)
+        self._active_seeds.add(infohash)
+        self._save_state()
+        logger.info(f"BT seeding: restored seed handle {infohash} ({entry.get('origin')}-origin)")
+        return "seeded"
+
+    def _files_intact(self, entries, save_path: str) -> bool:
+        """Every non-pad torrent entry present on disk with the exact size."""
+        for rel_path, size, flags in entries:
+            if bt_verify.is_pad_entry(rel_path, flags):
+                continue
+            path = os.path.join(save_path, *rel_path.split("/"))
+            if not os.path.exists(path) or os.path.getsize(path) != size:
+                return False
+        return True
+
     async def _seed_candidates(
         self, grouped: Dict[Tuple[str, str, str], List[BtFileContext]], seed_ratio: int
     ) -> None:
@@ -242,8 +351,8 @@ class Seeder:
                 for listing in listings:
                     if self._stopped:
                         return
-                    if listing.infohash_v1 in self._state:
-                        continue  # already seeding / seeded
+                    if listing.infohash_v1 in self._active_seeds:
+                        continue  # actively seeding this run
                     try:
                         torrent_bytes = await _provider_torrent_bytes(providers, source_names, client, listing)
                     except Exception:
@@ -314,7 +423,14 @@ class Seeder:
         self._state[infohash_v1] = {
             "origin": "hf" if any(c.file_path in cache_by_path for c in ctxs) else "swarm",
             "upload_at_seed_start": baseline,
+            # Listing identity for post-restart rehydration (P1-3).
+            "source": listing.source,
+            "torrent_url": listing.torrent_url,
+            "repo_type": listing.repo_type,
+            "repo_id": listing.repo_id,
+            "revision": listing.revision,
         }
+        self._active_seeds.add(infohash_v1)
         self._save_state()
         logger.info(f"BT seeding: now seeding {infohash_v1} ({self._state[infohash_v1]['origin']}-origin)")
         return True
@@ -417,6 +533,7 @@ class Seeder:
         for infohash in list(self._state.keys()):
             if await self._manager.remove_seed_torrent(infohash, cleanup=True):
                 self._state.pop(infohash, None)
+                self._active_seeds.discard(infohash)
                 self._save_state()
                 current = await self._run_io(get_folder_size, self._manager.bt_data_path)
                 if current < max_size:
@@ -427,11 +544,13 @@ class Seeder:
         for infohash in list(self._state.keys()):
             if await self._manager.remove_seed_torrent(infohash, cleanup=cleanup):
                 self._state.pop(infohash, None)
+                self._active_seeds.discard(infohash)
         self._save_state()
 
     def forget(self, infohash: str) -> None:
         """Drop state for a seed the engine stopped (ratio/toggle/manual)."""
         self._state.pop(infohash, None)
+        self._active_seeds.discard(infohash)
         self._save_state()
 
 
@@ -442,6 +561,19 @@ class Seeder:
 def is_offline_from_app(manager) -> bool:
     # The manager has no request context; offline mode is config-level here.
     return bool(getattr(manager._config, "offline", False))
+
+
+async def _provider_torrent_bytes(providers, source_names, client, listing) -> Optional[bytes]:
+    """Torrent bytes from the first configured provider that has one."""
+    for name in source_names:
+        provider = providers.get(name)
+        if provider is None:
+            continue
+        try:
+            return await provider.fetch_torrent_bytes(client, listing)
+        except Exception:
+            logger.exception(f"BT provider {name} fetch_torrent_bytes failed")
+    return None
 
 
 def _cache_complete(cache_dir: str) -> Tuple[Optional[int], bool]:

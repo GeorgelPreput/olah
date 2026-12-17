@@ -501,6 +501,176 @@ def test_cache_eviction_never_touches_bt_dir(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# P1-3: seeding resumes after restart (state rehydration)
+# ---------------------------------------------------------------------------
+
+class FakeProvider:
+    def __init__(self, torrent_bytes=b"t"):
+        self._bytes = torrent_bytes
+        self.fetches = 0
+
+    async def resolve_repo(self, client, repo_type, repo_id, commit):
+        return []
+
+    async def fetch_torrent_bytes(self, client, listing):
+        self.fetches += 1
+        return self._bytes
+
+
+def _seed_entry(infohash="1" * 40, baseline=7):
+    """A v2 state entry as _maybe_seed persists it (listing identity included)."""
+    return {
+        infohash: {
+            "origin": "swarm",
+            "upload_at_seed_start": baseline,
+            "source": "pirateface",
+            "torrent_url": "https://pirateface.co/api/torrents/" + infohash + ".torrent",
+            "repo_type": "models",
+            "repo_id": "org/repo",
+            "revision": COMMIT,
+        }
+    }
+
+
+def _intact_seed_file(manager, infohash="1" * 40, size=10):
+    """One intact non-pad file in the torrent dir + matching parsed entries."""
+    root = "root"
+    base = Path(manager.torrents_dir(infohash)) / root
+    base.mkdir(parents=True, exist_ok=True)
+    (base / "model.bin").write_bytes(b"0" * size)
+    return [(root + "/model.bin", size, 0)], manager.torrents_dir(infohash), root
+
+
+@pytest.mark.asyncio
+async def test_restart_restores_seed_handle_and_baseline(tmp_path):
+    """After a restart the persisted entry rehydrates: the seed handle is
+    re-added and the baseline is refreshed from the engine's post-add value
+    (restart-consistent via resume data), not left stale."""
+    manager = FakeManager(tmp_path)
+    manager.prepared = ("1" * 40, -1, None)
+    manager.add_seed_result = 4242
+    provider = FakeProvider()
+    manager.providers = {"pirateface": provider}
+    seeder = _seeder(manager)
+    seeder._state = _seed_entry()
+    seeder._torrent_paths = lambda engine, tb: _intact_seed_file(manager)
+    await seeder.scan()
+    assert manager.seeded == ["1" * 40]
+    assert seeder._state["1" * 40]["upload_at_seed_start"] == 4242
+    assert "1" * 40 in seeder._active_seeds
+    data = json.loads(Path(seeder.state_path).read_text())
+    assert data["version"] == 2
+    assert data["seeds"]["1" * 40]["torrent_url"].endswith(".torrent")
+    # Second scan: no duplicate handle, no second torrent fetch.
+    await seeder.scan()
+    assert manager.seeded == ["1" * 40]
+    assert provider.fetches == 1
+
+
+@pytest.mark.asyncio
+async def test_stale_entry_cleared_when_files_missing(tmp_path):
+    """Missing data on disk clears the entry so normal scanning can
+    re-materialize/re-seed; the seed add must not run on stale data."""
+    manager = FakeManager(tmp_path)
+    manager.prepared = ("1" * 40, -1, None)
+    provider = FakeProvider()
+    manager.providers = {"pirateface": provider}
+    seeder = _seeder(manager)
+    seeder._state = _seed_entry()
+    # Torrent parses, but no file was materialized on disk.
+    seeder._torrent_paths = lambda engine, tb: (
+        [("model.bin", 10, 0)], manager.torrents_dir("1" * 40), "model.bin",
+    )
+    await seeder.scan()
+    assert provider.fetches == 1
+    assert manager.seeded == []
+    assert seeder._state == {}
+
+
+@pytest.mark.asyncio
+async def test_fetch_failure_clears_stale_entry(tmp_path):
+    manager = FakeManager(tmp_path)
+    provider = FakeProvider(torrent_bytes=None)  # fetch fails
+    manager.providers = {"pirateface": provider}
+    seeder = _seeder(manager)
+    seeder._state = _seed_entry()
+    await seeder.scan()
+    assert seeder._state == {}
+    assert manager.seeded == []
+
+
+@pytest.mark.asyncio
+async def test_add_pending_keeps_entry_for_retry(tmp_path):
+    """Engine defers the re-add (fetch work pending / engine down): the entry
+    is kept for a later scan, not cleared and not marked active."""
+    manager = FakeManager(tmp_path)
+    manager.prepared = ("1" * 40, -1, None)
+    manager.add_seed_result = None
+    provider = FakeProvider()
+    manager.providers = {"pirateface": provider}
+    seeder = _seeder(manager)
+    seeder._state = _seed_entry()
+    seeder._torrent_paths = lambda engine, tb: _intact_seed_file(manager)
+    await seeder.scan()
+    assert provider.fetches == 1
+    assert manager.seeded == ["1" * 40]  # add attempted once; engine deferred
+    assert "1" * 40 in seeder._state  # kept for retry, not blocking later scans
+    assert "1" * 40 not in seeder._active_seeds
+
+
+@pytest.mark.parametrize("use_bt,seed_ratio", [(False, 1), (True, 0)])
+@pytest.mark.asyncio
+async def test_no_restore_when_disabled(tmp_path, use_bt, seed_ratio):
+    """No rehydration/seeding when use_bt=false or seed_ratio=0."""
+    manager = FakeManager(tmp_path, use_bt=use_bt, seed_ratio=seed_ratio)
+    provider = FakeProvider()
+    manager.providers = {"pirateface": provider}
+    seeder = _seeder(manager)
+    seeder._state = _seed_entry()
+    seeder._torrent_paths = lambda engine, tb: _intact_seed_file(manager)
+    await seeder.scan()
+    assert provider.fetches == 0
+    assert manager.seeded == []
+
+
+def test_v1_state_still_loads(tmp_path):
+    """Backward-safe: v1 entries load; they re-seed via the scan path."""
+    manager = FakeManager(tmp_path)
+    os.makedirs(manager.bt_data_path, exist_ok=True)
+    with open(os.path.join(manager.bt_data_path, "state.json"), "w") as f:
+        json.dump({"version": 1, "seeds": {"1" * 40: {"origin": "hf", "upload_at_seed_start": 3}}}, f)
+    seeder = Seeder(manager)
+    assert seeder._state["1" * 40]["upload_at_seed_start"] == 3
+
+
+@pytest.mark.asyncio
+async def test_unrestored_entry_does_not_block_scanning(tmp_path):
+    """P1-3: a state entry without an active handle must not permanently
+    block the scan from re-seeding that torrent."""
+    payload = b"hello world payload"
+    ctx = _materialize_ctx(tmp_path, payload, SHA, file_path="model.bin")
+    manager = FakeManager(tmp_path)
+    manager.prepared = ("1" * 40, -1, None)
+    provider = FakeProvider()
+    listing = make_listing()
+
+    async def resolve_repo(client, repo_type, repo_id, commit):
+        return [listing]
+
+    provider.resolve_repo = resolve_repo
+    manager.providers = {"pirateface": provider}
+    seeder = _seeder(manager)
+    seeder._state = _seed_entry()  # stale: no active handle this run
+    seeder._torrent_paths = lambda engine, tb: (
+        [("model.bin", len(payload), 0)], manager.torrents_dir("1" * 40), "model.bin",
+    )
+    await seeder._seed_candidates({("models", "org/repo", COMMIT): [ctx]}, seed_ratio=1)
+    assert manager.seeded == ["1" * 40]
+    assert "1" * 40 in seeder._active_seeds
+    assert seeder._state["1" * 40]["source"] == "pirateface"
+
+
+# ---------------------------------------------------------------------------
 # Provider wiring (P0-1 regression: per-scan factory raised ImportError)
 # ---------------------------------------------------------------------------
 
