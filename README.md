@@ -153,6 +153,26 @@ There is also a ready-made compose file with a `configs.toml` template under [`d
 cd docker/up
 docker compose up -d
 ```
+The compose template maps `6881/tcp` and `6881/udp` (BitTorrent), persists BT state
+on a `./bt-data` volume, and passes `USE_BT` / `BT_SEED_RATIO` through the
+environment (both default off).
+
+The published image does not include BitTorrent (no libtorrent). To use BT from
+Docker, build a local image from this repository's sources — the build installs
+the `olah[bt]` extra:
+```bash
+docker build -f docker/build@source/dockerfile -t olah:bt .
+```
+or install a PyPI release with the extra:
+```bash
+docker build -f docker/build@pypi/dockerfile \
+  --build-arg OLAH_SOURCE='olah[bt]==0.5.2' -t olah:bt .
+```
+Then run the compose with that image and BT enabled:
+```bash
+cd docker/up
+OLAH_IMAGE=olah:bt USE_BT=true docker compose up -d
+```
 
 ## More Configurations
 
@@ -281,7 +301,12 @@ read-only.
 
 - **Single process only.** `--workers > 1` disables BitTorrent (each worker logs the reason).
   Two Olah instances sharing one `bt-data-path` are also refused (owner lock).
-- **Docker:** map `6881/tcp` **and** `6881/udp` for swarm connectivity.
+- **Docker:** map `6881/tcp` **and** `6881/udp` for swarm connectivity (the
+  `docker/up` compose file does this, persists BT state on a `./bt-data` volume,
+  and passes `USE_BT` / `BT_SEED_RATIO` through). BT needs an image built with
+  the `olah[bt]` extra — see "Run with Docker". The engine waits
+  `bt-worker-grace` seconds (default 5) at startup so multi-worker setups are
+  detected and BT stays disabled there.
 - **Privacy:** a running BitTorrent client exposes your IP to peers. Leech-time uploads to the
   swarm while downloading are inherent BitTorrent behavior; ratio `0` only disables *post-download*
   seeding.
