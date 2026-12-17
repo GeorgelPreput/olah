@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -22,6 +23,7 @@ if str(SRC) not in sys.path:
 
 from olah.bt.routes import router as bt_router  # noqa: E402
 from olah.configs import OlahConfig  # noqa: E402
+from olah.server_routes import router as composite_router  # noqa: E402
 
 PAYLOAD = {
     "stored": {"use_bt": False, "seed_ratio": 0},
@@ -171,3 +173,52 @@ def test_post_without_manager_400():
     app.include_router(bt_router)
     client = TestClient(app)
     assert client.post("/api/settings/bt", json={"use_bt": True}).status_code == 400
+
+
+# --- Composite router: /api/settings/bt must not be shadowed by the HF API
+# catch-all (/api/{repo_type}/{org_repo}). Regression test with the real
+# olah.server_routes router, network-free via a mocked upstream. ---
+
+
+class _Upstream401(httpx.AsyncClient):
+    def __init__(self, *args, **kwargs):
+        kwargs.setdefault(
+            "transport",
+            httpx.MockTransport(
+                lambda request: httpx.Response(401, json={"error": "Unauthorized"})
+            ),
+        )
+        super().__init__(*args, **kwargs)
+
+
+def _composite_client(tmp_path, monkeypatch, manager=None):
+    config = OlahConfig()
+    config.repos_path = str(tmp_path / "cache")
+    config.hf_netloc = "upstream.invalid"
+    app = FastAPI()
+    app.state.app_settings = SimpleNamespace(config=config)
+    if manager is not None:
+        app.state.bt_manager = manager
+    app.include_router(composite_router)
+    monkeypatch.setattr(httpx, "AsyncClient", _Upstream401)
+    return TestClient(app)
+
+
+def test_composite_router_serves_bt_settings_not_catch_all(tmp_path, monkeypatch):
+    """GET /api/settings/bt must reach the BT handler, not the meta proxy."""
+    manager = FakeManager()
+    client = _composite_client(tmp_path, monkeypatch, manager)
+    r = client.get("/api/settings/bt")
+    assert r.status_code == 200
+    assert r.json()["writable"] is True
+    r = client.post("/api/settings/bt", json={"use_bt": True})
+    assert r.status_code == 200
+    assert manager.applied == [(True, None)]
+
+
+def test_composite_router_still_proxies_repo_api(tmp_path, monkeypatch):
+    """Real repo paths still hit the HF API meta proxy (unknown repo -> 401)."""
+    client = _composite_client(tmp_path, monkeypatch)
+    r = client.get("/api/models/org/repo")
+    assert r.status_code == 401
+    assert r.json() == {"error": "Repository not found"}
