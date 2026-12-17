@@ -30,6 +30,7 @@ if str(SRC) not in sys.path:
 import olah.bt.engine as bt_engine  # noqa: E402
 from olah.bt.engine import BtManager, FetchChild, TorrentJob, TorrentJobState  # noqa: E402
 from olah.bt.models import BtFileContext, TorrentFile, TorrentListing  # noqa: E402
+from olah.bt import verify as bt_verify  # noqa: E402
 from olah.configs import OlahConfig  # noqa: E402
 
 COMMIT = "a" * 40
@@ -440,3 +441,157 @@ def test_hash_child_file_uses_torrent_root_disk_path(tmp_path):
     assert manifest["file_path"] == "model.safetensors"
     assert manifest["whole_sha256"] == sha
     assert manifest["file_size"] == len(payload)
+
+
+# ---------------------------------------------------------------------------
+# P0-3: repeated GETs must not re-resolve / re-hash; negative cache consulted
+# ---------------------------------------------------------------------------
+
+def _make_available(manager):
+    """Eligible _acquire context without starting a session."""
+    manager._set_available()
+    manager.settings.set(use_bt=True)
+
+
+def _seed_verified(manager, ctx, payload=b"x" * 100, infohash="2" * 40):
+    """Install a verified manifest + matching on-disk BT copy for ctx.
+
+    ``payload`` must hash to ``ctx.expected_sha256`` and match its size.
+    """
+    rel = "bundle/" + ctx.file_path
+    file_path = os.path.join(manager.torrents_dir(infohash), *rel.split("/"))
+    os.makedirs(os.path.dirname(file_path), exist_ok=True)
+    with open(file_path, "wb") as f:
+        f.write(payload)
+    manifest = bt_verify.build_manifest(
+        repo_type=ctx.repo_type,
+        repo_id=ctx.repo_id,
+        commit=ctx.commit,
+        file_path=ctx.file_path,
+        expected_sha256=ctx.expected_sha256,
+        infohash_v1=infohash,
+        torrent_file_index=0,
+        validated_relative_path=rel,
+        file_path_on_disk=file_path,
+        file_size=ctx.file_size,
+        block_size=64 * 1024 * 1024,
+    )
+    with manager._state_lock:
+        manager._verified[ctx.dedup_key()] = {
+            "manifest_path": "memory",
+            "infohash_v1": infohash,
+            "manifest": manifest,
+        }
+
+
+def _counting_provider(resolves, fetches=None, listing=None):
+    class FakeProvider:
+        async def resolve(self, client, c):
+            resolves.append(c)
+            return listing
+
+        async def fetch_torrent_bytes(self, client, l):
+            if fetches is not None:
+                fetches.append(l)
+            return b"torrent-bytes"
+
+    return FakeProvider()
+
+
+def test_acquire_short_circuits_on_verified_manifest(tmp_path):
+    manager = make_manager(tmp_path)
+    _make_available(manager)
+    payload = b"x" * 100
+    ctx = make_ctx(sha=hashlib.sha256(payload).hexdigest())
+    _seed_verified(manager, ctx, payload=payload)
+    resolves = []
+    manager._providers = {"pirateface": _counting_provider(resolves)}
+
+    async def run():
+        manager._loop = asyncio.get_running_loop()
+        manager._http = object()
+        await manager._acquire(ctx)
+        await manager._acquire(ctx)
+
+    asyncio.run(run())
+    # Previously fired catalog resolve (and a full re-hash warm) per GET.
+    assert resolves == []
+    assert ctx.dedup_key() not in manager._interest
+
+
+def test_acquire_returns_while_interest_active(tmp_path):
+    manager = make_manager(tmp_path)
+    _make_available(manager)
+    ctx = make_ctx()
+    resolves = []
+    manager._providers = {"pirateface": _counting_provider(resolves)}
+    manager._interest[ctx.dedup_key()] = 1
+
+    async def run():
+        manager._loop = asyncio.get_running_loop()
+        manager._http = object()
+        await manager._acquire(ctx)
+
+    asyncio.run(run())
+    assert resolves == []
+    # Refcount untouched: additional requests add no double-counted work.
+    assert manager._interest[ctx.dedup_key()] == 1
+
+
+def test_start_child_collapses_duplicate_children(tmp_path):
+    manager = make_manager(tmp_path)
+    listing = make_listing()
+    ctx = make_ctx()
+    job = TorrentJob(listing.infohash_v1, listing, b"torrent")
+    active = FetchChild(ctx, listing, b"torrent", generation=0)
+    active.file_index = 0
+    active.torrent_rel_path = ctx.file_path
+    job.active = active
+    manager._torrent_jobs[job.infohash_v1] = job
+    manager._interest[ctx.dedup_key()] = 1
+
+    # Duplicate enqueue for the same file (second racing GET): collapsed.
+    manager._start_child(
+        None, None, job.infohash_v1, listing, b"torrent", ctx, 0, ctx.file_path, generation=0
+    )
+    assert manager._interest[ctx.dedup_key()] == 1  # previously 2: stuck refcount
+    assert not job.children
+
+    # Queued duplicate (different file active) also collapses, no re-hash.
+    other = FetchChild(make_ctx("other.bin"), listing, b"torrent", generation=0)
+    other.file_index = 1
+    job.active = other
+    job.children.append(active)
+    manager._start_child(
+        None, None, job.infohash_v1, listing, b"torrent", ctx, 0, ctx.file_path, generation=0
+    )
+    assert len(job.children) == 1  # previously 2: duplicate child re-hashes
+
+
+def test_enqueue_fetch_skips_negative_cached_exact(tmp_path):
+    manager = make_manager(tmp_path)
+    ctx = make_ctx()
+    listing = make_listing()
+    resolves = []
+    fetches = []
+    manager._providers = {"pirateface": _counting_provider(resolves, fetches, listing)}
+
+    def _reject(*_a, **_k):
+        raise ValueError("infohash mismatch")
+
+    manager._prepare_torrent = _reject
+
+    async def run():
+        manager._loop = asyncio.get_running_loop()
+        manager._http = object()
+        # First call: prepare rejects -> exact tuple negative-cached.
+        await manager._enqueue_fetch(ctx, generation=1)
+        key = bt_engine.NegativeCache.key("pirateface", listing.infohash_v1, ctx)
+        assert await manager._exact_negative.get(key) is True
+        # Second call: resolve may run, but fetch/verify work must be skipped.
+        await manager._enqueue_fetch(ctx, generation=1)
+
+    asyncio.run(run())
+    assert resolves == [ctx, ctx]
+    # Previously fetched (and re-prepared) the torrent on every trigger.
+    assert fetches == [listing]

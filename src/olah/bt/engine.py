@@ -39,6 +39,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import portalocker
 
 from olah.bt import libtorrent_available
+from olah.bt.catalogs import NegativeCache
 from olah.bt.models import BtFileContext, TorrentListing
 from olah.bt import verify as bt_verify
 from olah.utils.logging import build_logger
@@ -144,6 +145,9 @@ class BtManager:
         # Providers (created in start(); catalog dir under bt_data_path).
         self._providers: Dict[str, Any] = {}
         self._http: Optional[Any] = None
+        # Crypto-rejected (provider, infohash, file) tuples, consulted before
+        # any fetch/verify work is repeated for the same exact tuple.
+        self._exact_negative = NegativeCache()
 
         # Seeder hook (PR2). PR1 leaves this None.
         self.seeder = None
@@ -443,6 +447,15 @@ class BtManager:
             return
         if not self._eligible_size(ctx.file_size):
             return
+        # Short-circuit: a valid verified manifest (stat-checked against the
+        # BT copy on disk, unaffected by Olah cache eviction) or an in-flight
+        # acquisition already covers this file. Re-warming would re-run the
+        # catalog lookup, hash-check and full-file SHA-256 for nothing.
+        if self.get_verified(ctx) is not None:
+            return
+        with self._state_lock:
+            if self._interest.get(ctx.dedup_key(), 0) > 0:
+                return
         await self._enqueue_fetch(ctx, generation)
 
     def _eligible_size(self, file_size: int) -> bool:
@@ -469,6 +482,13 @@ class BtManager:
                 logger.exception(f"BT provider {name} resolve failed")
                 listing = None
             if listing is None:
+                continue
+            # Crypto-rejected tuples stay negative-cached for the TTL; skip
+            # before any fetch/verify work is repeated for the same tuple.
+            if await self._exact_negative.get(
+                NegativeCache.key(listing.source, listing.infohash_v1, ctx)
+            ):
+                listing = None
                 continue
             torrent_bytes = await provider.fetch_torrent_bytes(self._http, listing)
             if torrent_bytes is None:
@@ -504,10 +524,6 @@ class BtManager:
 
     async def _negative_cache_exact(self, listing: TorrentListing, ctx: BtFileContext) -> None:
         # Exact (provider, infohash, file identity) tuple; long/permanent.
-        from olah.bt.catalogs import NegativeCache
-
-        if not hasattr(self, "_exact_negative"):
-            self._exact_negative = NegativeCache()
         await self._exact_negative.set(
             NegativeCache.key(listing.source, listing.infohash_v1, ctx),
             ttl=float(self._config.bt_negative_ttl),
@@ -818,6 +834,15 @@ class BtManager:
             job = TorrentJob(infohash, listing, torrent_bytes)
             job.generation = generation
             self._torrent_jobs[infohash] = job
+        # Collapse duplicate acquisitions: the same file already active or
+        # queued for this infohash must not get a second child (it would
+        # re-run the hash-check and full-file SHA-256), nor a second
+        # interest refcount that would never be released.
+        key = ctx.dedup_key()
+        if (job.active is not None and job.active.ctx.dedup_key() == key) or any(
+            c.ctx.dedup_key() == key for c in job.children
+        ):
+            return
         child = FetchChild(ctx, listing, torrent_bytes, generation)
         child.file_index = file_index
         child.torrent_rel_path = target_full_rel
