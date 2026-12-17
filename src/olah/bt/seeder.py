@@ -611,9 +611,9 @@ class Seeder:
                 ):
                     ok = False
                     break
-            entry = self._materializing.get(infohash_v1)
-            if entry is not None:
-                with self._mat_lock:
+            with self._mat_lock:
+                entry = self._materializing.get(infohash_v1)
+                if entry is not None:
                     entry["files"].append(rel_path)
         if not ok:
             await self._cleanup_failed_attempt(save_path, infohash_v1, created)
