@@ -14,7 +14,10 @@ as a verified BT copy (swarm-origin). Partial torrents are never seeded.
 Materialization streams the real cache bytes (final-block padding trimmed)
 through SHA-256 into the BT dir, so a seeded torrent always matches the
 listing's published digests; any mismatch deletes the staging file and skips
-the torrent.
+the torrent. Verification is mandatory (P1-7): a cache entry is only
+seedable when a trusted 64-hex digest exists (the LFS oid from meta.bin,
+HTTP quotes stripped, or the listing's file sha256) and the streamed bytes
+match it; otherwise the torrent is skipped.
 
 Seed handles are strictly separate from fetch handles: the engine adds one
 only after every fetch child for the infohash is drained and its fetch handle
@@ -31,7 +34,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from fastapi.concurrency import run_in_threadpool
 
 from olah.bt import verify as bt_verify
-from olah.bt.models import BtFileContext, TorrentListing
+from olah.bt.models import BtFileContext, TorrentListing, is_sha256_hex
 from olah.cache.olah_cache import OlahCache
 from olah.utils.logging import build_logger
 
@@ -392,11 +395,25 @@ class Seeder:
             # torrents); the cache is keyed HF-relative.
             ctx = cache_by_path.get(bt_verify.hf_relative_path(rel_path, root_name))
             if ctx is not None:
+                # P1-7: resolve a trusted digest — the cache's LFS oid first
+                # (HTTP quotes stripped), else the listing's file sha256.
+                # With neither, the file is refused (never seeded unverified).
+                expected = _trusted_sha256(ctx.expected_sha256)
+                if not expected:
+                    hf_rel = bt_verify.hf_relative_path(rel_path, root_name)
+                    expected = next(
+                        (
+                            tf.sha256
+                            for tf in listing.files
+                            if tf.path == hf_rel and is_sha256_hex(tf.sha256)
+                        ),
+                        "",
+                    )
                 # HF-origin: materialize into the BT dir with streaming SHA verify.
                 # rel_path is the full disk-relative path libtorrent writes.
                 final_path = os.path.join(save_path, *rel_path.split("/"))
                 pre_existed = os.path.exists(final_path) and os.path.getsize(final_path) == size
-                if not await self._materialize_from_cache(ctx, infohash_v1, rel_path, size):
+                if not await self._materialize_from_cache(ctx, infohash_v1, rel_path, size, expected):
                     ok = False
                     break
                 if not pre_existed:
@@ -439,17 +456,39 @@ class Seeder:
         """Parse torrent entries via the module helper (tests patch this)."""
         return _torrent_paths(engine, torrent_bytes)
 
-    async def _materialize_from_cache(self, ctx: BtFileContext, infohash_v1: str, rel_path: str, size: int) -> bool:
-        return await self._run_io(self._materialize_from_cache_sync, ctx, infohash_v1, rel_path, size)
+    async def _materialize_from_cache(
+        self, ctx: BtFileContext, infohash_v1: str, rel_path: str, size: int, expected_sha: str = ""
+    ) -> bool:
+        return await self._run_io(
+            self._materialize_from_cache_sync, ctx, infohash_v1, rel_path, size, expected_sha
+        )
 
-    def _materialize_from_cache_sync(self, ctx: BtFileContext, infohash_v1: str, rel_path: str, size: int) -> bool:
-        """Stream real cache bytes (padding trimmed) -> SHA256 -> staging file."""
+    def _materialize_from_cache_sync(
+        self, ctx: BtFileContext, infohash_v1: str, rel_path: str, size: int, expected_sha: str = ""
+    ) -> bool:
+        """Stream real cache bytes (padding trimmed) -> SHA256 -> staging file.
+
+        P1-7: verification is mandatory. `expected_sha` (defaulting to the
+        ctx digest) must be a trusted 64-hex digest; without one nothing is
+        materialized and the torrent is skipped.
+        """
         save_path = self._manager.torrents_dir(infohash_v1)
         final_path = os.path.join(save_path, *rel_path.split("/"))
+        expected = _trusted_sha256(expected_sha if expected_sha else ctx.expected_sha256)
+        if not expected:
+            logger.warning(f"BT seeding: no trusted SHA-256 for {rel_path}; refusing to materialize")
+            return False
         if os.path.exists(final_path) and os.path.getsize(final_path) == size:
-            return True  # already materialized (verified swarm copy or prior run)
-        if ctx.expected_sha256 and not re.fullmatch(r"[0-9a-f]{64}", ctx.expected_sha256):
-            return False  # only trust a raw lfs.oid-shaped digest
+            # A prior run (including the pre-P1-7 seeder) may have written
+            # unverified bytes here: verify before trusting, and on mismatch
+            # re-materialize verified cache bytes over it.
+            try:
+                if _file_sha256_matches(final_path, expected):
+                    return True  # already materialized and verified
+            except OSError:
+                logger.exception(f"BT seeding: reading existing {rel_path} failed; re-materializing")
+            else:
+                logger.warning(f"BT seeding: existing {rel_path} failed SHA check; re-materializing")
         cache_dir = os.path.join(
             self._config.repos_path,
             "files",
@@ -483,7 +522,7 @@ class Seeder:
             except OSError:
                 pass
             return False
-        if ctx.expected_sha256 and sha.hexdigest() != ctx.expected_sha256:
+        if sha.hexdigest() != expected:
             logger.warning(f"BT seeding: SHA mismatch for {rel_path}; discarding staging copy")
             try:
                 os.remove(tmp_path)
@@ -603,8 +642,30 @@ def _cache_complete(cache_dir: str) -> Tuple[Optional[int], bool]:
             pass
 
 
+def _trusted_sha256(value: str) -> str:
+    """A trusted 64-hex digest from a value that may carry HTTP etag quoting.
+
+    Cache meta (meta.bin) stores the etag verbatim, and files.py stores the
+    LFS oid as a quoted HTTP etag (``"<oid>"``). Strip quotes/whitespace
+    before validating; anything that is not 64-char lowercase hex is not a
+    trusted digest (P1-7).
+    """
+    v = (value or "").strip()
+    if len(v) >= 2 and v.startswith('"') and v.endswith('"'):
+        v = v[1:-1].strip()
+    return v if is_sha256_hex(v) else ""
+
+
+def _file_sha256_matches(path: str, expected: str) -> bool:
+    sha = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            sha.update(chunk)
+    return sha.hexdigest() == expected
+
+
 def _cache_sha256_from_meta(cache_dir: str) -> str:
-    """The cache's content etag: the raw lfs.oid for LFS entries (64 hex)."""
+    """The cache's content digest: the LFS oid (64 hex), etag quotes stripped."""
     try:
         cache = OlahCache(cache_dir)
     except Exception:
@@ -616,7 +677,7 @@ def _cache_sha256_from_meta(cache_dir: str) -> str:
             cache.close()
         except Exception:
             pass
-    return etag if re.fullmatch(r"[0-9a-f]{64}", etag) else ""
+    return _trusted_sha256(etag)
 
 
 def _iter_stream_sync(cache: OlahCache, size: int, chunk: int = 1024 * 1024):

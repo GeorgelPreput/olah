@@ -30,7 +30,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from olah.bt.seeder import Seeder, _cache_complete  # noqa: E402
+from olah.bt.seeder import Seeder, _cache_complete, _cache_sha256_from_meta  # noqa: E402
 from olah.cache.olah_cache import OlahCache  # noqa: E402
 from olah.configs import OlahConfig  # noqa: E402
 from olah.bt.models import BtFileContext, TorrentFile, TorrentListing  # noqa: E402
@@ -42,14 +42,15 @@ CHUNK = 256
 
 
 def _write_complete_cache(cache_dir: str, payload: bytes, sha: str) -> None:
-    """A fully cached entry: meta.bin (with etag=sha) + every block present."""
+    """A fully cached entry: meta.bin (with the etag stored as files.py does:
+    a quoted HTTP etag around the LFS oid) + every block present."""
     os.makedirs(cache_dir, exist_ok=True)
     cache = OlahCache(
         cache_dir,
         file_size=len(payload),
         block_size=BLOCK,
         chunk_size=CHUNK,
-        expected_etag=sha,
+        expected_etag=f'"{sha}"',
     )
     try:
         n = cache._get_block_number()
@@ -248,6 +249,121 @@ def test_materialize_zero_byte(tmp_path):
     assert ok is True
     out = Path(manager.torrents_dir("3" * 40)) / "empty.bin"
     assert out.exists() and out.read_bytes() == b""
+
+
+# ---------------------------------------------------------------------------
+# P1-7: SHA verification is mandatory (quoted etags are the on-disk reality)
+# ---------------------------------------------------------------------------
+
+def test_cache_sha_from_meta_recognizes_quoted_etag(tmp_path):
+    """Real caches store the LFS oid as a quoted HTTP etag; that must yield
+    the digest, while non-digest pseudo etags must not."""
+    payload = b"hello world payload"
+    cache_dir = str(tmp_path / "repos" / "files" / "models" / "org" / "repo" / "resolve" / COMMIT / "model.bin")
+    _write_complete_cache(cache_dir, payload, SHA)
+    assert _cache_sha256_from_meta(cache_dir) == SHA
+    # A URL-derived pseudo etag is never a trusted digest.
+    pseudo_dir = str(tmp_path / "repos" / "files" / "models" / "org" / "repo" / "resolve" / COMMIT / "plain.bin")
+    _write_complete_cache(pseudo_dir, payload, "deadbeef-10")
+    assert _cache_sha256_from_meta(pseudo_dir) == ""
+
+
+def test_materialize_without_trusted_digest_refuses(tmp_path):
+    """P1-7: no trusted digest -> nothing is materialized, nothing is seeded."""
+    payload = b"hello world payload"
+    infohash = "5" * 40
+    cache_dir = str(tmp_path / "repos" / "files" / "models" / "org" / "repo" / "resolve" / COMMIT / "model.bin")
+    # Complete cache whose etag is a URL pseudo etag: no trusted digest.
+    _write_complete_cache(cache_dir, payload, "deadbeef-10")
+    ctx = BtFileContext(
+        repo_type="models", org="org", repo="repo", commit=COMMIT,
+        file_path="model.bin", file_size=len(payload), expected_sha256="",
+    )
+    manager = FakeManager(tmp_path)
+    seeder = _seeder(manager)
+    ok = seeder._materialize_from_cache_sync(ctx, infohash, "model.bin", len(payload))
+    assert ok is False
+    out = Path(manager.torrents_dir(infohash)) / "model.bin"
+    assert not out.exists()
+    assert list(Path(manager.torrents_dir(infohash)).glob("*.staging.*")) == []
+
+
+def test_materialize_zero_byte_wrong_digest_refuses(tmp_path):
+    """P1-7: zero-byte files are verified too (sha256 of empty bytes)."""
+    ctx = _materialize_ctx(tmp_path, b"", "f" * 64, file_path="empty.bin")
+    manager = FakeManager(tmp_path)
+    seeder = _seeder(manager)
+    ok = seeder._materialize_from_cache_sync(ctx, "6" * 40, "empty.bin", 0)
+    assert ok is False
+    assert not (Path(manager.torrents_dir("6" * 40)) / "empty.bin").exists()
+
+
+def test_materialize_reverifies_pre_existing_file(tmp_path):
+    """P1-7: a same-size file from a prior (possibly pre-fix) run is
+    re-verified; a corrupt copy is replaced with verified cache bytes."""
+    payload = b"hello world payload"
+    infohash = "7" * 40
+    ctx = _materialize_ctx(tmp_path, payload, SHA)
+    manager = FakeManager(tmp_path)
+    seeder = _seeder(manager)
+    assert seeder._materialize_from_cache_sync(ctx, infohash, "model.bin", len(payload)) is True
+    out = Path(manager.torrents_dir(infohash)) / "model.bin"
+    # Corrupt in place, same size.
+    out.write_bytes(b"x" * len(payload))
+    assert seeder._materialize_from_cache_sync(ctx, infohash, "model.bin", len(payload)) is True
+    assert out.read_bytes() == payload
+
+
+@pytest.mark.asyncio
+async def test_maybe_seed_refuses_when_no_trusted_digest(tmp_path):
+    """P1-7: cache oid unusable and the listing carries no sha256 -> the
+    torrent is never seeded."""
+    payload = b"hello world payload"
+    cache_dir = str(tmp_path / "repos" / "files" / "models" / "org" / "repo" / "resolve" / COMMIT / "model.bin")
+    _write_complete_cache(cache_dir, payload, "deadbeef-10")
+    ctx = BtFileContext(
+        repo_type="models", org="org", repo="repo", commit=COMMIT,
+        file_path="model.bin", file_size=len(payload), expected_sha256="",
+    )
+    manager = FakeManager(tmp_path)
+    manager.prepared = ("1" * 40, -1, None)
+    seeder = _seeder(manager)
+    seeder._torrent_paths = lambda engine, tb: (
+        [("model.bin", len(payload), 0)],
+        manager.torrents_dir("1" * 40),
+        "model.bin",
+    )
+    listing = make_listing(files=[TorrentFile(path="model.bin", size=len(payload), sha256=None)])
+    seeded = await seeder._maybe_seed(listing, b"t", [ctx], seed_ratio=1)
+    assert seeded is False
+    assert manager.seeded == []
+    assert not (Path(manager.torrents_dir("1" * 40)) / "model.bin").exists()
+
+
+@pytest.mark.asyncio
+async def test_maybe_seed_falls_back_to_listing_sha256(tmp_path):
+    """P1-7: when the cache etag is not a digest, the listing's file sha256
+    is the trusted expected digest and materialization verifies against it."""
+    payload = b"hello world payload"
+    cache_dir = str(tmp_path / "repos" / "files" / "models" / "org" / "repo" / "resolve" / COMMIT / "model.bin")
+    _write_complete_cache(cache_dir, payload, "deadbeef-10")
+    ctx = BtFileContext(
+        repo_type="models", org="org", repo="repo", commit=COMMIT,
+        file_path="model.bin", file_size=len(payload), expected_sha256="",
+    )
+    manager = FakeManager(tmp_path)
+    manager.prepared = ("1" * 40, -1, None)
+    seeder = _seeder(manager)
+    seeder._torrent_paths = lambda engine, tb: (
+        [("model.bin", len(payload), 0)],
+        manager.torrents_dir("1" * 40),
+        "model.bin",
+    )
+    listing = make_listing(files=[TorrentFile(path="model.bin", size=len(payload), sha256=SHA)])
+    seeded = await seeder._maybe_seed(listing, b"t", [ctx], seed_ratio=1)
+    assert seeded is True
+    assert manager.seeded == ["1" * 40]
+    assert (Path(manager.torrents_dir("1" * 40)) / "model.bin").read_bytes() == payload
 
 
 # ---------------------------------------------------------------------------
@@ -749,9 +865,9 @@ async def test_materialize_does_not_starve_event_loop(tmp_path):
     seeder = _seeder(manager)
     original = seeder._materialize_from_cache_sync
 
-    def slow(ctx_, infohash, rel_path, size):
+    def slow(ctx_, infohash, rel_path, size, expected_sha=""):
         time.sleep(0.5)
-        return original(ctx_, infohash, rel_path, size)
+        return original(ctx_, infohash, rel_path, size, expected_sha)
 
     seeder._materialize_from_cache_sync = slow
     infohash = "4" * 40
