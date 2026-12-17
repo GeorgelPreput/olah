@@ -645,6 +645,24 @@ def test_job_with_queued_sibling_not_retired(tmp_path):
     assert list(job.children) == [c2]
 
 
+def test_deferred_children_behind_seed_handle_not_retired(tmp_path):
+    """P2-2 + P1-5: a job deferred behind a live seed handle keeps its queued
+    children and interest; retirement must not fire on the deferral path."""
+    manager = make_manager(tmp_path)
+    job, c1, c2 = _job_with_children()
+    manager._torrent_jobs[job.infohash_v1] = job
+    manager._interest[c1.ctx.dedup_key()] = 1
+    manager._interest[c2.ctx.dedup_key()] = 1
+    manager._seed_handles[job.infohash_v1] = object()  # live seed handle owns the slot
+
+    manager._handle_command(None, None, ("activate_next", job.infohash_v1))
+
+    assert manager._torrent_jobs.get(job.infohash_v1) is job
+    assert job.active is None
+    assert len(job.children) == 2
+    assert c1.ctx.dedup_key() in manager._interest
+
+
 class _CycleSession:
     """Session stand-in for full start/finish cycles (no libtorrent)."""
 
