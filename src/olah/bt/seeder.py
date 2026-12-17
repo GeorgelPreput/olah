@@ -28,6 +28,8 @@ import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
+from fastapi.concurrency import run_in_threadpool
+
 from olah.bt import verify as bt_verify
 from olah.bt.models import BtFileContext, TorrentListing
 from olah.cache.olah_cache import OlahCache
@@ -139,7 +141,21 @@ class Seeder:
             return
         await self._seed_candidates(grouped, seed_ratio)
 
-    def _collect_candidates(self) -> Dict[Tuple[str, str, str], List[BtFileContext]]:
+    async def _run_io(self, fn, *args):
+        """Run blocking seeder filesystem work off the event loop.
+
+        Prefers the manager's bounded I/O executor; falls back to FastAPI's
+        bounded threadpool (fakes/tests without the engine).
+        """
+        executor = getattr(self._manager, "_io_executor", None)
+        if executor is not None:
+            return await asyncio.get_running_loop().run_in_executor(executor, fn, *args)
+        return await run_in_threadpool(fn, *args)
+
+    async def _collect_candidates(self) -> Dict[Tuple[str, str, str], List[BtFileContext]]:
+        return await self._run_io(self._collect_candidates_sync)
+
+    def _collect_candidates_sync(self) -> Dict[Tuple[str, str, str], List[BtFileContext]]:
         """Complete Olah-cache entries grouped by (repo_type, repo_id, commit)."""
         repos_path = self._config.repos_path
         grouped: Dict[Tuple[str, str, str], List[BtFileContext]] = {}
@@ -266,7 +282,7 @@ class Seeder:
             if ctx is not None:
                 # HF-origin: materialize into the BT dir with streaming SHA verify.
                 # rel_path is the full disk-relative path libtorrent writes.
-                if not self._materialize_from_cache(ctx, infohash_v1, rel_path, size):
+                if not await self._materialize_from_cache(ctx, infohash_v1, rel_path, size):
                     ok = False
                     break
             else:
@@ -298,7 +314,10 @@ class Seeder:
         """Parse torrent entries via the module helper (tests patch this)."""
         return _torrent_paths(engine, torrent_bytes)
 
-    def _materialize_from_cache(self, ctx: BtFileContext, infohash_v1: str, rel_path: str, size: int) -> bool:
+    async def _materialize_from_cache(self, ctx: BtFileContext, infohash_v1: str, rel_path: str, size: int) -> bool:
+        return await self._run_io(self._materialize_from_cache_sync, ctx, infohash_v1, rel_path, size)
+
+    def _materialize_from_cache_sync(self, ctx: BtFileContext, infohash_v1: str, rel_path: str, size: int) -> bool:
         """Stream real cache bytes (padding trimmed) -> SHA256 -> staging file."""
         save_path = self._manager.torrents_dir(infohash_v1)
         final_path = os.path.join(save_path, *rel_path.split("/"))
@@ -357,7 +376,7 @@ class Seeder:
             return True
         from olah.utils.disk_utils import get_folder_size
 
-        current = get_folder_size(self._manager.bt_data_path)
+        current = await self._run_io(get_folder_size, self._manager.bt_data_path)
         if current < max_size:
             return True
         # Evict stopped/oldest non-active seeds first (never active ones).
@@ -365,7 +384,7 @@ class Seeder:
             if await self._manager.remove_seed_torrent(infohash, cleanup=True):
                 self._state.pop(infohash, None)
                 self._save_state()
-                current = get_folder_size(self._manager.bt_data_path)
+                current = await self._run_io(get_folder_size, self._manager.bt_data_path)
                 if current < max_size:
                     return True
         return False

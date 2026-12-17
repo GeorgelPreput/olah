@@ -12,10 +12,13 @@ Deterministic: the engine-facing calls are faked; OlahCache (no libtorrent)
 provides the real cache behavior.
 """
 
+import asyncio
 import hashlib
 import json
 import os
 import sys
+import threading
+import time
 import zlib
 from pathlib import Path
 from types import SimpleNamespace
@@ -141,7 +144,7 @@ def test_scanner_namespaced_and_canonical(tmp_path):
 
     manager = FakeManager(tmp_path)
     seeder = _seeder(manager)
-    grouped = seeder._collect_candidates()
+    grouped = seeder._collect_candidates_sync()
     keys = {(k[0], k[1], k[2]) for k in grouped}
     assert ("models", "org/repo", COMMIT) in keys
     assert ("models", "bert-base", COMMIT) in keys
@@ -179,7 +182,7 @@ def test_non_40hex_commit_skipped(tmp_path):
     cache_dir = tmp_path / "repos" / "files" / "models" / "org" / "repo" / "resolve" / "HEAD" / "x.bin"
     _write_complete_cache(str(cache_dir), b"x", hashlib.sha256(b"x").hexdigest())
     manager = FakeManager(tmp_path)
-    grouped = _seeder(manager)._collect_candidates()
+    grouped = _seeder(manager)._collect_candidates_sync()
     assert grouped == {}
 
 
@@ -205,12 +208,12 @@ def test_materialize_streams_sha_and_writes_file(tmp_path):
     manager = FakeManager(tmp_path)
     seeder = _seeder(manager)
     infohash = "1" * 40
-    ok = seeder._materialize_from_cache(ctx, infohash, "model.bin", len(payload))
+    ok = seeder._materialize_from_cache_sync(ctx, infohash, "model.bin", len(payload))
     assert ok is True
     out = Path(manager.torrents_dir(infohash)) / "model.bin"
     assert out.read_bytes() == payload
     # Idempotent: second call short-circuits on size match.
-    assert seeder._materialize_from_cache(ctx, infohash, "model.bin", len(payload)) is True
+    assert seeder._materialize_from_cache_sync(ctx, infohash, "model.bin", len(payload)) is True
 
 
 def test_materialize_sha_mismatch_discards(tmp_path):
@@ -222,7 +225,7 @@ def test_materialize_sha_mismatch_discards(tmp_path):
     # reject since content != wrong_sha.
     manager = FakeManager(tmp_path)
     seeder = _seeder(manager)
-    ok = seeder._materialize_from_cache(ctx, "2" * 40, "model.bin", len(payload))
+    ok = seeder._materialize_from_cache_sync(ctx, "2" * 40, "model.bin", len(payload))
     assert ok is False
     # No staging file left behind.
     leftover = list(Path(manager.torrents_dir("2" * 40)).glob("*.staging.*"))
@@ -234,7 +237,7 @@ def test_materialize_zero_byte(tmp_path):
     ctx = _materialize_ctx(tmp_path, b"", empty_sha, file_path="empty.bin")
     manager = FakeManager(tmp_path)
     seeder = _seeder(manager)
-    ok = seeder._materialize_from_cache(ctx, "3" * 40, "empty.bin", 0)
+    ok = seeder._materialize_from_cache_sync(ctx, "3" * 40, "empty.bin", 0)
     assert ok is True
     out = Path(manager.torrents_dir("3" * 40)) / "empty.bin"
     assert out.exists() and out.read_bytes() == b""
@@ -412,3 +415,93 @@ async def test_seed_candidates_uses_manager_providers(tmp_path):
     )
     await seeder._seed_candidates({("models", "org/repo", COMMIT): [ctx]}, seed_ratio=1)
     assert provider.calls == [("models", "org/repo", COMMIT)]
+
+
+# ---------------------------------------------------------------------------
+# P1-1: blocking walk/materialization must not starve the event loop
+# ---------------------------------------------------------------------------
+
+async def _run_with_heartbeat(coro):
+    """Run `coro` alongside a 10ms heartbeat; return (result, beat timestamps)."""
+    beats = []
+    done = asyncio.Event()
+
+    async def heartbeat():
+        while not done.is_set():
+            beats.append(time.monotonic())
+            await asyncio.sleep(0.01)
+
+    hb = asyncio.create_task(heartbeat())
+    try:
+        result = await coro
+    finally:
+        done.set()
+        await hb
+    return result, beats
+
+
+@pytest.mark.asyncio
+async def test_scan_walk_does_not_starve_event_loop(tmp_path):
+    """A 0.5s blocking cache-tree walk (no manager executor: FastAPI
+    threadpool fallback) must not stop a concurrent coroutine."""
+    def slow_walk():
+        time.sleep(0.5)
+        return {}
+
+    manager = FakeManager(tmp_path)
+    seeder = _seeder(manager)
+    seeder._collect_candidates_sync = slow_walk
+    (result, beats) = await _run_with_heartbeat(seeder.scan())
+    assert result is None
+    # Heartbeat kept ticking while the walk blocked a worker thread.
+    assert len(beats) >= 5
+
+
+@pytest.mark.asyncio
+async def test_materialize_does_not_starve_event_loop(tmp_path):
+    """A 0.5s blocking materialization/SHA stream must not stop the loop and
+    must still materialize the file correctly."""
+    payload = b"hello world payload"
+    ctx = _materialize_ctx(tmp_path, payload, SHA)
+    manager = FakeManager(tmp_path)
+    seeder = _seeder(manager)
+    original = seeder._materialize_from_cache_sync
+
+    def slow(ctx_, infohash, rel_path, size):
+        time.sleep(0.5)
+        return original(ctx_, infohash, rel_path, size)
+
+    seeder._materialize_from_cache_sync = slow
+    infohash = "4" * 40
+    (ok, beats) = await _run_with_heartbeat(
+        seeder._materialize_from_cache(ctx, infohash, "model.bin", len(payload))
+    )
+    assert ok is True
+    assert len(beats) >= 5
+    out = Path(manager.torrents_dir(infohash)) / "model.bin"
+    assert out.read_bytes() == payload
+
+
+@pytest.mark.asyncio
+async def test_scan_prefers_manager_io_executor(tmp_path):
+    """When the manager owns its bounded I/O executor, the walk runs there."""
+    import concurrent.futures
+
+    manager = FakeManager(tmp_path)
+    executor = concurrent.futures.ThreadPoolExecutor(
+        max_workers=1, thread_name_prefix="olah-bt-io"
+    )
+    manager._io_executor = executor
+    seeder = _seeder(manager)
+    seen = {}
+
+    def walk():
+        seen["thread"] = threading.current_thread().name
+        return {}
+
+    seeder._collect_candidates_sync = walk
+    try:
+        await seeder.scan()
+    finally:
+        executor.shutdown(wait=True)
+    assert seen["thread"].startswith("olah-bt-io")
