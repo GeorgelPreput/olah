@@ -111,6 +111,23 @@ class TorrentJob:
         self.seed_blocked_reason: Optional[str] = None
 
 
+def _session_settings(listen: str, user_agent: str, enable_dht: bool) -> dict:
+    """Build session settings for libtorrent 2.x bindings, which expose
+    settings as plain dicts (lt.settings_pack no longer exists there)."""
+    import libtorrent as lt
+
+    settings = lt.default_settings()
+    settings["listen_interfaces"] = listen
+    settings["user_agent"] = user_agent
+    settings["enable_dht"] = enable_dht
+    settings["alert_mask"] = int(
+        lt.alert_category.status
+        | lt.alert_category.error
+        | lt.alert_category.storage
+    )
+    return settings
+
+
 class BtManager:
     """Owns the libtorrent session thread, the handle registry, and manifests.
 
@@ -871,18 +888,12 @@ class BtManager:
     def _session_main(self) -> None:
         import libtorrent as lt
 
-        settings = lt.settings_pack()
-        settings["listen_interfaces"] = f"0.0.0.0:{int(self._config.bt_listen_port)}"
-        settings["user_agent"] = f"olah/{_olah_version()}"
-        settings["enable_dht"] = bool(self._config.bt_dht)
-        session = lt.session(settings)
-
-        alert_mask = (
-            lt.alert.category_t.status_notification
-            | lt.alert.category_t.error_notification
-            | lt.alert.category_t.storage_notification
+        settings = _session_settings(
+            listen=f"0.0.0.0:{int(self._config.bt_listen_port)}",
+            user_agent=f"olah/{_olah_version()}",
+            enable_dht=bool(self._config.bt_dht),
         )
-        session.apply_settings({lt.settings_pack.alert_mask: int(alert_mask)})
+        session = lt.session(settings)
 
         last_multi_check = 0.0
         last_size_check = 0.0
@@ -1009,9 +1020,10 @@ class BtManager:
             self._interest.clear()
         try:
             session.pause()
-            session.abort()
         except Exception:
             pass
+        # libtorrent 2.x has no session.abort(); the session is destroyed when
+        # the thread drops its last reference after the command loop exits.
 
     # ------------------------------------------------------- child engine
 
