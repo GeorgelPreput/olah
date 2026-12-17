@@ -491,6 +491,147 @@ def test_cancel_child_by_key_removes_queued_child(tmp_path):
     assert c2.ctx.dedup_key() not in manager._interest
 
 
+class _RemoveSession:
+    """Session stand-in recording remove_torrent calls (no libtorrent)."""
+
+    def __init__(self):
+        self.removed = []
+
+    def remove_torrent(self, handle):
+        self.removed.append(handle)
+
+
+def test_child_done_retires_finished_job(tmp_path):
+    """P2-2: the last child's success must retire the job, not leak it.
+
+    The activate_next-idle retirement path never fires for the final child
+    (no wake is queued), so success must retire the job itself or
+    _torrent_jobs grows unboundedly and status inflates.
+    """
+    manager = make_manager(tmp_path)
+    job = TorrentJob("3" * 40, make_listing("3" * 40), b"")
+    child = FetchChild(make_ctx(), job.listing, b"", generation=0)
+    job.active = child
+    manager._torrent_jobs[job.infohash_v1] = job
+    manager._interest[child.ctx.dedup_key()] = 1
+
+    assert manager._handle_command(None, None, ("child_done", job.infohash_v1, child)) is True
+
+    assert job.infohash_v1 not in manager._torrent_jobs
+    assert manager.status()["torrents_active"] == 0
+    assert manager.status()["jobs"] == []
+
+
+def test_failed_child_retires_empty_job(tmp_path):
+    """P2-2: timeout/error failure of the last child retires the job and
+    leaves no stale handle in the session."""
+    manager = make_manager(tmp_path)
+    job = TorrentJob("4" * 40, make_listing("4" * 40), b"")
+    child = FetchChild(make_ctx(), job.listing, b"", generation=0)
+    job.active = child
+    handle = object()  # live fetch handle
+    job.handle = handle
+    manager._torrent_jobs[job.infohash_v1] = job
+    manager._interest[child.ctx.dedup_key()] = 1
+    session = _RemoveSession()
+
+    manager._fail_child(session, job, child, "torrent error")
+
+    assert session.removed == [handle]  # handle removed, none left stale
+    assert job.handle is None
+    assert job.infohash_v1 not in manager._torrent_jobs
+    assert manager.status()["torrents_active"] == 0
+
+
+def test_sha_mismatch_child_retires_empty_job(tmp_path):
+    """P2-2: a SHA-mismatched last child leaves no empty job behind."""
+    manager = make_manager(tmp_path)
+    job = TorrentJob("5" * 40, make_listing("5" * 40), b"")
+    child = FetchChild(make_ctx(), job.listing, b"", generation=0)
+    job.active = child
+    manager._torrent_jobs[job.infohash_v1] = job
+    manager._interest[child.ctx.dedup_key()] = 1
+
+    manager._handle_sha_mismatch(_RemoveSession(), None, job, child, "sha mismatch")
+
+    assert job.infohash_v1 not in manager._torrent_jobs
+    assert child.ctx.dedup_key() not in manager._interest
+    assert manager.status()["torrents_active"] == 0
+
+
+def test_job_with_queued_sibling_not_retired(tmp_path):
+    """P2-2: retirement must not fire while queued work remains."""
+    manager = make_manager(tmp_path)
+    job, c1, c2 = _job_with_children()
+    manager._torrent_jobs[job.infohash_v1] = job
+    manager._interest[c1.ctx.dedup_key()] = 1
+    manager._interest[c2.ctx.dedup_key()] = 1
+    job.children.remove(c1)  # c1 is active, not queued
+    job.active = c1
+
+    manager._finish_child(job, c1, ok=True)
+
+    assert manager._torrent_jobs.get(job.infohash_v1) is job
+    assert job.state == TorrentJobState.ADDING
+    assert list(job.children) == [c2]
+
+
+class _CycleSession:
+    """Session stand-in for full start/finish cycles (no libtorrent)."""
+
+    def __init__(self):
+        self.added = []
+        self.removed = []
+
+    def add_torrent(self, atp):
+        self.added.append(atp)
+        return SimpleNamespace(
+            torrent_file=lambda: (_ for _ in ()).throw(RuntimeError("no metadata")),
+            file_priority=lambda i, p: None,
+            resume=lambda: None,
+            status=lambda: SimpleNamespace(total_payload_download=0),
+        )
+
+    def remove_torrent(self, handle):
+        self.removed.append(handle)
+
+
+class _CycleLt:
+    torrent_flags = SimpleNamespace(paused=1, auto_managed=2, seed_mode=4)
+
+    @staticmethod
+    def add_torrent_params():
+        return SimpleNamespace(ti=None, save_path=None, flags=0)
+
+    @staticmethod
+    def torrent_info(data):
+        return SimpleNamespace(files=lambda: SimpleNamespace(num_files=lambda: 1))
+
+
+def test_repeated_cycles_do_not_grow_job_registry(tmp_path):
+    """P2-2: repeated fetch/verify cycles must not accumulate empty jobs."""
+    manager = make_manager(tmp_path)
+    session, lt = _CycleSession(), _CycleLt()
+    infohash = "6" * 40
+    for _ in range(3):
+        ctx = make_ctx()
+        manager._start_child(
+            session, lt, infohash, make_listing(infohash), b"t", ctx, 0, "model.safetensors", 0
+        )
+        job = manager._torrent_jobs.get(infohash)
+        assert job is not None and job.handle is not None
+        # Faithful success tail: the handle is removed (as _on_resume_data
+        # does) before verification completes with child_done.
+        session.remove_torrent(job.handle)
+        job.handle = None
+        assert manager._handle_command(session, lt, ("child_done", infohash, job.active)) is True
+        assert infohash not in manager._torrent_jobs
+
+    assert manager._torrent_jobs == {}
+    assert manager._interest == {}
+    assert manager.status()["torrents_active"] == 0
+
+
 def test_enqueue_command_generation_mismatch_discards(tmp_path):
     manager = make_manager(tmp_path)
     manager._loop = asyncio.new_event_loop()

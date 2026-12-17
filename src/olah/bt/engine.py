@@ -1381,6 +1381,11 @@ class BtManager:
             else:
                 job.state = TorrentJobState.DONE if ok else TorrentJobState.FAILED
                 wake = False
+                # Last child finished and nothing else owns the job (no live
+                # handle, so no flush/resume/remove is in flight): retire it
+                # here — no activate_next fires for an empty job (P2-2).
+                if job.handle is None:
+                    self._torrent_jobs.pop(job.infohash_v1, None)
         if wake:
             self._cmd_queue.put(("activate_next", job.infohash_v1))
 
