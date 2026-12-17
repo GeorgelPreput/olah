@@ -19,6 +19,7 @@ import os
 import queue
 import sys
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -172,6 +173,154 @@ def test_start_disabled_env_reports_multi_worker(tmp_path, monkeypatch):
         eng.libtorrent_available = orig
 
 
+def test_start_default_off_creates_no_resources(tmp_path, monkeypatch):
+    """P1-8c: default-off startup must not create any BT resource, delay
+    startup, or open a session; reading GET /api/settings/bt must not start it."""
+    monkeypatch.delenv("USE_BT", raising=False)
+    monkeypatch.delenv("BT_SEED_RATIO", raising=False)
+    monkeypatch.setattr(bt_engine, "libtorrent_available", lambda: True)
+    # Safety net if the idle gate regresses: never open a real session.
+    monkeypatch.setattr(BtManager, "_session_main", _fake_session_main)
+    manager = make_manager(tmp_path, grace=5)
+
+    async def run():
+        before = {t.name for t in threading.enumerate()}
+        t0 = time.monotonic()
+        await manager.start()
+        elapsed = time.monotonic() - t0
+        try:
+            assert manager.is_available() is False
+            # Deliberately idle, distinct from fault reasons.
+            assert manager.unavailable_reason() == "disabled"
+            assert manager._started is False
+            assert manager._thread is None
+            assert manager._owner_fh is None
+            assert manager._loop is None
+            assert manager.providers == {}
+            assert manager.seeder is None
+            assert not (tmp_path / "bt-data").exists()
+            new_bt_threads = [
+                t.name for t in threading.enumerate()
+                if t.name.startswith("olah-bt-") and t.name not in before
+            ]
+            assert not new_bt_threads, new_bt_threads
+            # No bt_worker_grace sleep on the default-off path.
+            assert elapsed < 2.0
+            # GET /api/settings/bt payload must not spawn the engine.
+            status = manager.api_status()
+            assert status["available"] is False
+            assert status["unavailable_reason"] == "disabled"
+            assert manager._started is False
+            assert not (tmp_path / "bt-data").exists()
+        finally:
+            await manager.shutdown()
+
+    asyncio.run(run())
+
+
+def test_enable_after_default_off_lazily_starts_and_acquires(tmp_path, monkeypatch):
+    """P1-8c: enabling via the settings POST after a default-off startup must
+    lazily run the full init path (dirs, providers, worker registry, owner
+    lock, session) and make acquisition work; disable/enable again still works
+    (P0-5)."""
+    monkeypatch.delenv("USE_BT", raising=False)
+    monkeypatch.delenv("BT_SEED_RATIO", raising=False)
+    monkeypatch.setattr(bt_engine, "libtorrent_available", lambda: True)
+    monkeypatch.setattr(BtManager, "_session_main", _fake_session_main)
+    manager = make_manager(tmp_path, grace=0)
+
+    async def run():
+        await manager.start()
+        assert manager.unavailable_reason() == "disabled"
+        assert not (tmp_path / "bt-data").exists()
+
+        ctx = make_ctx()
+        calls = []
+
+        class FakeProvider:
+            async def resolve(self, client, c):
+                calls.append(c)
+                return None
+
+        status = await manager.apply_settings(True, None)
+        try:
+            assert status["available"] is True
+            assert status["unavailable_reason"] is None
+            assert manager._started is True
+            assert manager._engine_alive() is True
+            assert set(manager.providers) == {"pirateface", "openface"}
+            assert (tmp_path / "bt-data" / "workers").is_dir()
+            assert manager._owner_fh is not None
+
+            # Acquisition path is live: trigger_acquisition reaches providers.
+            manager._providers = {"pirateface": FakeProvider()}
+            manager.trigger_acquisition(ctx)
+            await asyncio.sleep(0.2)
+            assert calls == [ctx]
+
+            # Toggle off (P0-5), then on again.
+            status = await manager.apply_settings(False, None)
+            assert status["unavailable_reason"] == "disabled"
+            assert manager._engine_alive() is False
+
+            status = await manager.apply_settings(True, None)
+            assert status["available"] is True
+            assert manager._engine_alive() is True
+        finally:
+            await manager.shutdown()
+
+    asyncio.run(run())
+
+
+def test_start_use_bt_true_ratio_zero_still_starts(tmp_path, monkeypatch):
+    """P1-8c: seed ratio 0 with use_bt=true still uses BT fetches (only
+    seeding stays off), so the engine must start."""
+    monkeypatch.setenv("USE_BT", "true")
+    monkeypatch.setenv("BT_SEED_RATIO", "0")
+    monkeypatch.setattr(bt_engine, "libtorrent_available", lambda: True)
+    monkeypatch.setattr(BtManager, "_session_main", _fake_session_main)
+    manager = make_manager(tmp_path, grace=0)
+
+    async def run():
+        await manager.start()
+        try:
+            assert manager.is_available() is True
+            assert (tmp_path / "bt-data").is_dir()
+            assert manager._engine_alive() is True
+        finally:
+            await manager.shutdown()
+
+    asyncio.run(run())
+
+
+def test_start_invalid_ratio_warns_but_bt_stays_idle(tmp_path, monkeypatch):
+    """P1-4 ordering + P1-8c: env is parsed (invalid BT_SEED_RATIO warns on
+    PR1) before the default-off idle gate; no resources are created either
+    way. PR2 makes the ratio strict and fails startup instead."""
+    monkeypatch.setenv("USE_BT", "false")
+    monkeypatch.setenv("BT_SEED_RATIO", "garbage")
+    import olah.bt.settings as bt_settings
+
+    warnings_seen = []
+    monkeypatch.setattr(bt_settings, "logger", SimpleNamespace(warning=warnings_seen.append))
+    monkeypatch.setattr(bt_engine, "libtorrent_available", lambda: True)
+    monkeypatch.setattr(BtManager, "_session_main", _fake_session_main)
+    manager = make_manager(tmp_path)
+
+    async def run():
+        await manager.start()
+        try:
+            assert any("BT_SEED_RATIO" in w for w in warnings_seen)
+            assert manager.unavailable_reason() == "disabled"
+            assert manager._started is False
+            assert manager._thread is None
+            assert not (tmp_path / "bt-data").exists()
+        finally:
+            await manager.shutdown()
+
+    asyncio.run(run())
+
+
 # ---------------------------------------------------------------------------
 # Provider wiring (P0-1 regression: per-call factory raised ImportError)
 # ---------------------------------------------------------------------------
@@ -180,6 +329,7 @@ def test_start_builds_providers_once(tmp_path, monkeypatch):
     import olah.bt.engine as eng
     from olah.bt.catalogs import OpenFaceProvider, PirateFaceProvider
 
+    monkeypatch.setenv("USE_BT", "true")
     monkeypatch.setattr(eng, "libtorrent_available", lambda: True)
     # No real libtorrent session in tests: the thread body is irrelevant here.
     monkeypatch.setattr(eng.BtManager, "_session_main", lambda self: None)
@@ -245,6 +395,7 @@ def test_fresh_worker_counting(tmp_path):
 def test_owner_lock_second_manager_refused(tmp_path, monkeypatch):
     import olah.bt.engine as eng
 
+    monkeypatch.setenv("USE_BT", "true")
     orig = eng.libtorrent_available
     eng.libtorrent_available = lambda: True
     try:
@@ -809,6 +960,7 @@ def _fake_session_main(self) -> None:
 
 
 def _toggle_manager(tmp_path, monkeypatch):
+    monkeypatch.setenv("USE_BT", "true")
     monkeypatch.setattr(bt_engine, "libtorrent_available", lambda: True)
     monkeypatch.setattr(BtManager, "_session_main", _fake_session_main)
     return make_manager(tmp_path)

@@ -201,20 +201,43 @@ class BtManager:
             )
 
     async def start(self) -> None:
-        """Register worker, take the owner lock, and start the session thread.
+        """Validate env/config, then fully initialize only when BT is enabled.
 
         Never raises for 'expected' unavailability (missing libtorrent, owner
         lock held, multi-worker): those set available=False with a reason.
-        Config errors (nesting) DO raise -- the operator must fix the config.
+        Config errors (nesting, invalid env) DO raise -- the operator must fix
+        the config. Default-off (P1-8c): no bt-data dirs, providers, worker
+        registry, heartbeat, owner lock, session/listen port/DHT, seeder, and
+        no grace sleep; enabling later runs the same path lazily.
         """
-        # Env validation first: a typo in USE_BT/BT_SEED_RATIO must fail
-        # startup before any directory, worker file, lock or thread exists.
-        from olah.bt.settings import validate_startup_env
+        # Env validation first: a typo in USE_BT must fail startup before any
+        # directory, worker file, lock or thread exists (BT_SEED_RATIO follows
+        # validate_startup_env's PR1 warn-only policy).
+        from olah.bt.settings import parse_use_bt_env, validate_startup_env
 
         validate_startup_env(strict_seed_ratio=False)  # PR1: seed ratio ignored
         self.validate_paths(self._config)
         if self._started:
             return
+        if not libtorrent_available():
+            self._set_unavailable("libtorrent_missing")
+            return
+        if os.environ.get("OLAH_BT_DISABLED") == "1":
+            self._set_unavailable("multi_worker")
+            return
+        use_bt = parse_use_bt_env(os.environ.get("USE_BT"))
+        if use_bt is None:
+            use_bt = self.settings.stored().get("use_bt", False)
+        if not use_bt:
+            # Deliberately idle, not unavailable-by-fault; the dashboard
+            # toggle can still enable BT later via _enable_engine().
+            self._set_unavailable("disabled")
+            return
+        await self._initialize_engine()
+
+    async def _initialize_engine(self) -> None:
+        """Full BT init: dirs, providers, worker registry, grace, owner lock,
+        session thread, seeder. Shared by startup and lazy enable (P1-8c)."""
         self._loop = asyncio.get_running_loop()
         if not libtorrent_available():
             self._set_unavailable("libtorrent_missing")
@@ -777,12 +800,19 @@ class BtManager:
         self._resolve_pending_futures()
 
     async def _enable_engine(self) -> None:
-        """Toggle-on: recreate the session thread after a disable (P0-5)."""
-        if not self._started or self._engine_alive():
+        """Toggle-on: recreate the session thread after a disable (P0-5), or
+        lazily run the full init path when startup stayed idle (P1-8c)."""
+        if self._engine_alive():
             return
-        # multi_worker / owner_lock / libtorrent_missing are not recoverable
-        # by toggling; only a clean disable leaves the engine restartable.
+        # multi_worker / owner_lock / libtorrent_missing / shutdown are not
+        # recoverable by toggling; only a clean disable (or the default-off
+        # idle state) leaves the engine startable.
         if self.unavailable_reason() not in (None, "disabled"):
+            return
+        if not self._started:
+            # Default-off idle: dirs, providers, worker registry, grace,
+            # owner lock, session thread and seeder are created only now.
+            await self._initialize_engine()
             return
         self._thread = threading.Thread(target=self._session_main, daemon=True, name="olah-bt-session")
         self._thread.start()
