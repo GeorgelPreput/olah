@@ -33,6 +33,7 @@ import hashlib
 import json
 import os
 import re
+import threading
 from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi.concurrency import run_in_threadpool
@@ -66,6 +67,10 @@ class Seeder:
         # state entries without it are stale/unrestored and must not block
         # scanning (P1-3).
         self._active_seeds: set = set()
+        # In-progress seed materializations (event loop mutates; guarded so
+        # status() can snapshot from any thread): infohash -> {"origin", "files"}.
+        self._materializing: Dict[str, Dict[str, Any]] = {}
+        self._mat_lock = threading.Lock()
         self._load_state()
 
     # ------------------------------------------------------------- state
@@ -97,6 +102,30 @@ class Seeder:
             os.replace(tmp, self.state_path)
         except OSError:
             logger.warning("BT seeder: persisting state.json failed")
+
+    # ------------------------------------------------------------- status
+
+    def status_entries(self) -> List[Dict[str, Any]]:
+        """In-memory snapshot of in-progress seed materializations.
+
+        Read from any thread (BtManager.status()); no filesystem access.
+        """
+        with self._mat_lock:
+            items = [(ih, dict(entry)) for ih, entry in self._materializing.items()]
+        return [
+            {
+                "infohash": ih,
+                "state": "materializing_seed",
+                "files": list(entry.get("files") or []),
+                "origin": entry.get("origin"),
+            }
+            for ih, entry in items
+        ]
+
+    def seed_origin(self, infohash: str) -> Optional[str]:
+        """Seed origin ('hf'/'swarm') from persisted state, if known."""
+        entry = self._state.get(infohash)
+        return entry.get("origin") if entry else None
 
     # ---------------------------------------------------------- lifecycle
 
@@ -492,7 +521,39 @@ class Seeder:
         cache_by_path: Dict[str, BtFileContext] = (
             {} if origin == "swarm" else {c.file_path: c for c in ctxs}
         )
+        origin_name = origin or ("hf" if cache_by_path else "swarm")
+        # P2-1: expose in-progress materialization to status() via a
+        # thread-safe snapshot; popped whatever the attempt outcome is.
+        with self._mat_lock:
+            self._materializing[infohash_v1] = {"origin": origin_name, "files": []}
+        try:
+            return await self._materialize_and_add(
+                infohash_v1,
+                listing,
+                torrent_bytes,
+                entries,
+                save_path,
+                root_name,
+                cache_by_path,
+                origin_name,
+            )
+        finally:
+            with self._mat_lock:
+                self._materializing.pop(infohash_v1, None)
 
+    async def _materialize_and_add(
+        self,
+        infohash_v1: str,
+        listing: TorrentListing,
+        torrent_bytes: bytes,
+        entries,
+        save_path: str,
+        root_name: str,
+        cache_by_path: Dict[str, BtFileContext],
+        origin_name: str,
+    ) -> bool:
+        """Per-file verify/materialize, then add the separate seed handle."""
+        engine = self._manager
         ok = True
         # Final files this attempt created (not short-circuited pre-existing
         # copies). On failure only these may be removed — never the whole dir.
@@ -550,6 +611,10 @@ class Seeder:
                 ):
                     ok = False
                     break
+            entry = self._materializing.get(infohash_v1)
+            if entry is not None:
+                with self._mat_lock:
+                    entry["files"].append(rel_path)
         if not ok:
             await self._cleanup_failed_attempt(save_path, infohash_v1, created)
             return False
@@ -564,7 +629,7 @@ class Seeder:
             await self._cleanup_failed_attempt(save_path, infohash_v1, created)
             return False
         self._state[infohash_v1] = {
-            "origin": origin or ("hf" if cache_by_path else "swarm"),
+            "origin": origin_name,
             "upload_at_seed_start": baseline,
             # Listing identity for post-restart rehydration (P1-3).
             "source": listing.source,

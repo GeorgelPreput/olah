@@ -797,6 +797,89 @@ def test_refresh_bt_data_bytes_reads_disk(tmp_path):
     assert manager.status()["bt_data_bytes"] == 4096
 
 
+class _SeedHandle:
+    """Handle for _start_seed/_seed_tick: metadata + mutable counters."""
+
+    def __init__(self, upload=700, download=25):
+        self.upload = upload
+        self.download = download
+
+    def torrent_file(self):
+        return SimpleNamespace(
+            files=lambda: _FakeFileStorage([("model.bin", 200, 0), (".pad/0", 10, 1)])
+        )
+
+    def resume(self):
+        pass
+
+    def status(self):
+        return SimpleNamespace(all_time_upload=self.upload, all_time_download=self.download)
+
+
+def test_start_seed_populates_status_snapshot(tmp_path):
+    manager = make_manager(tmp_path)
+    ih = "3" * 40
+    Path(manager.torrents_dir(ih)).mkdir(parents=True)
+    handle = _SeedHandle()
+
+    class _Session:
+        def add_torrent(self, atp):
+            return handle
+
+    manager._start_seed(_Session(), _FakeAddLt(), ih, b"t", None)
+    entry = [j for j in manager.status()["jobs"] if j["infohash"] == ih][0]
+    assert entry["state"] == "seeding"
+    assert entry["files"] == ["model.bin"]  # pad file excluded
+    assert entry["uploaded_bytes"] == 0
+    assert entry["ratio"] == 0.0
+
+
+def test_seed_tick_updates_ratio_snapshot(tmp_path):
+    manager = make_manager(tmp_path)
+    manager.settings.set(use_bt=True)
+    manager.settings.set(seed_ratio=2)
+    ih = "2" * 40
+    Path(manager.torrents_dir(ih)).mkdir(parents=True)
+    handle = _SeedHandle(upload=900, download=25)
+
+    class _Session:
+        def add_torrent(self, atp):
+            return handle
+
+    manager._start_seed(_Session(), _FakeAddLt(), ih, b"t", None)
+    handle.upload = 1100  # 200 non-pad bytes uploaded since add
+    manager._seed_tick(None, None)
+    entry = [j for j in manager.status()["jobs"] if j["infohash"] == ih][0]
+    assert entry["uploaded_bytes"] == 200
+    assert entry["downloaded_bytes"] == 25
+    assert entry["ratio"] == 1.0
+
+
+def test_seed_tick_stops_at_target_and_drops_snapshot(tmp_path):
+    manager = make_manager(tmp_path)
+    manager.settings.set(use_bt=True)
+    manager.settings.set(seed_ratio=2)
+    ih = "2" * 40
+    Path(manager.torrents_dir(ih)).mkdir(parents=True)
+    handle = _SeedHandle(upload=700, download=0)
+
+    class _Session:
+        def add_torrent(self, atp):
+            return handle
+
+    manager._start_seed(_Session(), _FakeAddLt(), ih, b"t", None)
+    handle.upload = 3300  # (3300-700)/200 = 13 >= seed_ratio 2
+    manager._loop = asyncio.new_event_loop()
+    try:
+        manager._seed_tick(None, None)
+    finally:
+        manager._loop.close()
+    with manager._state_lock:
+        assert manager._seed_handles == {}
+        assert manager._seed_status == {}
+    assert all(j["state"] != "seeding" for j in manager.status()["jobs"])
+
+
 def test_negative_cache_exact_key(tmp_path):
     manager = make_manager(tmp_path)
     listing = make_listing()

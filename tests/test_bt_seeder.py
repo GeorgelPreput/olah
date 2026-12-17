@@ -32,6 +32,7 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from olah.bt.seeder import Seeder, _cache_complete, _cache_sha256_from_meta, _stat_sync  # noqa: E402
+from olah.bt.engine import BtManager  # noqa: E402
 from olah.cache.olah_cache import OlahCache  # noqa: E402
 from olah.configs import OlahConfig  # noqa: E402
 from olah.bt.models import BtFileContext, TorrentFile, TorrentListing  # noqa: E402
@@ -1419,3 +1420,95 @@ async def test_swarm_prefers_listing_matching_verified_infohash(tmp_path):
     await seeder.scan()
     assert provider.fetched == [SWARM_IH]
     assert manager.seeded == [SWARM_IH]
+
+
+# ---------------------------------------------------------------------------
+# P2-1: seeding visibility in manager status
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_status_entries_track_materializing(tmp_path):
+    payload = b"hello world payload"
+    ctx = _materialize_ctx(tmp_path, payload, SHA, file_path="model.bin")
+    manager = FakeManager(tmp_path)
+    manager.prepared = ("1" * 40, -1, None)
+    seeder = _seeder(manager)
+    seeder._torrent_paths = lambda engine, tb: (
+        [("model.bin", len(payload), 0)],
+        manager.torrents_dir("1" * 40),
+        "model.bin",
+    )
+    listing = make_listing()
+    seen = {}
+
+    async def fake_add(infohash, tb, l):
+        seen["entries"] = seeder.status_entries()
+        return 0
+
+    manager.add_seed_torrent = fake_add
+    seeded = await seeder._maybe_seed(listing, b"t", [ctx], seed_ratio=1)
+    assert seeded is True
+    assert seen["entries"] == [
+        {"infohash": "1" * 40, "state": "materializing_seed", "files": ["model.bin"], "origin": "hf"}
+    ]
+    assert seeder.status_entries() == []  # popped after the attempt
+    assert seeder.seed_origin("1" * 40) == "hf"
+
+
+@pytest.mark.asyncio
+async def test_status_entries_cleared_on_refusal(tmp_path):
+    payload = b"hello world payload"
+    cache_dir = str(tmp_path / "repos" / "files" / "models" / "org" / "repo" / "resolve" / COMMIT / "model.bin")
+    _write_complete_cache(cache_dir, payload, "deadbeef-10")
+    ctx = BtFileContext(
+        repo_type="models", org="org", repo="repo", commit=COMMIT,
+        file_path="model.bin", file_size=len(payload), expected_sha256="",
+    )
+    manager = FakeManager(tmp_path)
+    manager.prepared = ("1" * 40, -1, None)
+    seeder = _seeder(manager)
+    seeder._torrent_paths = lambda engine, tb: (
+        [("model.bin", len(payload), 0)],
+        manager.torrents_dir("1" * 40),
+        "model.bin",
+    )
+    listing = make_listing(files=[TorrentFile(path="model.bin", size=len(payload), sha256=None)])
+    seeded = await seeder._maybe_seed(listing, b"t", [ctx], seed_ratio=1)
+    assert seeded is False
+    assert seeder.status_entries() == []
+
+
+def test_manager_status_merges_seeder_entries(tmp_path):
+    config = OlahConfig()
+    config.repos_path = str(tmp_path / "repos")
+    config.bt_data_path = str(tmp_path / "bt-data")
+    manager = BtManager(config)
+    seeder = Seeder(manager)
+    manager.seeder = seeder
+
+    with seeder._mat_lock:
+        seeder._materializing["1" * 40] = {"origin": "hf", "files": ["a.bin"]}
+    st = manager.status()
+    entry = next(j for j in st["jobs"] if j["infohash"] == "1" * 40)
+    assert entry["state"] == "materializing_seed"
+    assert entry["files"] == ["a.bin"]
+    assert entry["origin"] == "hf"
+    assert st["torrents_active"] == 1
+
+    with manager._state_lock:
+        manager._seed_status["2" * 40] = {
+            "infohash": "2" * 40, "state": "seeding", "files": [],
+            "uploaded_bytes": 0, "downloaded_bytes": 0, "ratio": 0.0,
+        }
+    seeder._state["2" * 40] = {"origin": "swarm"}
+    st = manager.status()
+    seed_entry = next(j for j in st["jobs"] if j["infohash"] == "2" * 40)
+    assert seed_entry["state"] == "seeding"
+    assert seed_entry["origin"] == "swarm"
+
+    # No duplicate when a materializing infohash already has a job entry.
+    with seeder._mat_lock:
+        seeder._materializing["2" * 40] = {"origin": "swarm", "files": []}
+    st = manager.status()
+    assert sum(1 for j in st["jobs"] if j["infohash"] == "2" * 40) == 1
+    assert st["torrents_active"] == len(st["jobs"])

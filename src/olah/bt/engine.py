@@ -200,6 +200,10 @@ class BtManager:
         self._seed_handles: Dict[str, Any] = {}
         self._seed_totals: Dict[str, int] = {}
         self._seed_baselines: Dict[str, int] = {}
+        # API-facing seed snapshot (engine thread writes, status() reads;
+        # guarded by _state_lock): infohash -> {infohash, state, files,
+        # uploaded_bytes, downloaded_bytes, ratio}.
+        self._seed_status: Dict[str, Dict[str, Any]] = {}
         self._last_seed_tick = 0.0
 
     # ------------------------------------------------------------------ paths
@@ -783,8 +787,9 @@ class BtManager:
 
     def status(self) -> Dict[str, Any]:
         # Pure in-memory snapshot: job states are normalized to the API-facing
-        # names (plan §4) and bt_data_bytes is the session-thread-cached size,
-        # so a status read never walks the filesystem (never blocks the loop).
+        # names (plan §4), seed snapshots are maintained by the session thread,
+        # and bt_data_bytes is the session-thread-cached size, so a status read
+        # never walks the filesystem (never blocks the loop).
         with self._state_lock:
             jobs = []
             for job in self._torrent_jobs.values():
@@ -801,13 +806,26 @@ class BtManager:
                         "files": files,
                     }
                 )
+            jobs.extend(dict(entry) for entry in self._seed_status.values())
             snapshot = {
-                "torrents_active": len(self._torrent_jobs),
                 "uploaded_bytes": self._uploaded_bytes,
                 "downloaded_bytes": self._downloaded_bytes,
                 "bt_data_bytes": self._bt_data_bytes,
                 "jobs": jobs,
             }
+        # Seeder visibility (P2-1): materializing entries and seed origins.
+        # The seeder's dicts are event-loop-owned; read-only snapshot here.
+        if self.seeder is not None:
+            for entry in self.seeder.status_entries():
+                if all(j["infohash"] != entry["infohash"] for j in jobs):
+                    jobs.append(entry)
+            for entry in jobs:
+                if "origin" not in entry:
+                    origin = self.seeder.seed_origin(entry["infohash"])
+                    if origin:
+                        entry["origin"] = origin
+        # Count after the seeder merge so materializing entries are included.
+        snapshot["torrents_active"] = len(jobs)
         return snapshot
 
     def _refresh_bt_data_bytes(self) -> None:
@@ -1072,8 +1090,9 @@ class BtManager:
         atp.flags |= lt.torrent_flags.paused
         atp.flags &= ~lt.torrent_flags.auto_managed
         handle = session.add_torrent(atp)
-        # Total non-pad bytes for ratio math.
+        # Total non-pad bytes for ratio math + file paths for status().
         total = 0
+        files: List[str] = []
         try:
             fs = handle.torrent_file().files()
             for i in range(fs.num_files()):
@@ -1084,8 +1103,10 @@ class BtManager:
                     flags = int(getattr(fs.file_flags(i), "value", 0))
                 if not (flags & bt_verify.LT_FLAG_PAD_FILE):
                     total += fs.file_size(i)
+                    files.append(fs.file_path(i))
         except Exception:
             total = 0
+            files = []
         handle.resume()
         # all_time_upload is cumulative for the handle's lifetime; with
         # restored resume data it carries the pre-restart count, so the
@@ -1099,6 +1120,14 @@ class BtManager:
             self._seed_handles[infohash] = handle
             self._seed_totals[infohash] = total
             self._seed_baselines[infohash] = baseline
+            self._seed_status[infohash] = {
+                "infohash": infohash,
+                "state": "seeding",
+                "files": files,
+                "uploaded_bytes": 0,
+                "downloaded_bytes": 0,
+                "ratio": 0.0,
+            }
         return baseline
 
     def _remove_seed_handle(self, session, lt, infohash: str, cleanup: bool) -> bool:
@@ -1108,6 +1137,7 @@ class BtManager:
                 return False
             self._seed_totals.pop(infohash, None)
             self._seed_baselines.pop(infohash, None)
+            self._seed_status.pop(infohash, None)
         try:
             session.remove_torrent(handle)
         except Exception:
@@ -1167,11 +1197,19 @@ class BtManager:
             if total <= 0:
                 continue
             try:
-                uploaded = int(handle.status().all_time_upload)
+                st = handle.status()
+                uploaded = int(st.all_time_upload)
+                downloaded = int(getattr(st, "all_time_download", 0))
             except Exception:
                 continue
-            baseline = self._seed_baselines.get(infohash, 0)
-            ratio = (uploaded - baseline) / total
+            with self._state_lock:
+                baseline = self._seed_baselines.get(infohash, 0)
+                ratio = (uploaded - baseline) / total
+                entry = self._seed_status.get(infohash)
+                if entry is not None:
+                    entry["uploaded_bytes"] = uploaded - baseline
+                    entry["downloaded_bytes"] = downloaded
+                    entry["ratio"] = ratio
             if seed_ratio != -1 and ratio >= seed_ratio:
                 logger.info(f"BT seeding: {infohash} reached ratio {ratio:.2f}; stopping")
                 if self._remove_seed_handle(session, lt, infohash, cleanup):
@@ -1246,6 +1284,7 @@ class BtManager:
             self._seed_handles.clear()
             self._seed_totals.clear()
             self._seed_baselines.clear()
+            self._seed_status.clear()
         for infohash in seed_stopped:
             if self._loop is not None:
                 self._loop.call_soon_threadsafe(self._on_seed_stopped, infohash)
