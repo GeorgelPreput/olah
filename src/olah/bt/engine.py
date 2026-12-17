@@ -1153,9 +1153,11 @@ class BtManager:
 
     async def add_seed_torrent(self, infohash: str, torrent_bytes: bytes, listing) -> Optional[int]:
         """Add a separate seed handle; returns its upload baseline, or None."""
-        if self._thread is None or self._loop is None:
+        if self._loop is None:
             return None
         future: asyncio.Future = self._loop.create_future()
+        if not self._register_future(future):
+            return None  # engine disabled/dead: nothing would consume this
         self._cmd_queue.put(
             ("add_seed", self._generation, infohash, torrent_bytes, listing, future)
         )
@@ -1169,9 +1171,11 @@ class BtManager:
         return result
 
     async def remove_seed_torrent(self, infohash: str, cleanup: bool) -> bool:
-        if self._thread is None or self._loop is None:
+        if self._loop is None:
             return False
         future: asyncio.Future = self._loop.create_future()
+        if not self._register_future(future):
+            return False  # engine disabled/dead: nothing would consume this
         self._cmd_queue.put(("remove_seed", self._generation, infohash, cleanup, future))
         try:
             return bool(await future)
@@ -1203,6 +1207,15 @@ class BtManager:
         with self._state_lock:
             self._torrent_jobs.clear()
             self._interest.clear()
+            # Seed handles die with the session; forget them so a later enable
+            # re-scans and re-seeds from scratch instead of seeing stale handles.
+            seed_stopped = list(self._seed_handles)
+            self._seed_handles.clear()
+            self._seed_totals.clear()
+            self._seed_baselines.clear()
+        for infohash in seed_stopped:
+            if self._loop is not None:
+                self._loop.call_soon_threadsafe(self._on_seed_stopped, infohash)
         try:
             session.pause()
         except Exception:

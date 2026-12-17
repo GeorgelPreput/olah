@@ -1530,3 +1530,58 @@ def test_enable_does_not_override_other_unavailability(tmp_path, monkeypatch):
             await manager.shutdown()
 
     asyncio.run(run())
+
+
+def test_add_seed_torrent_no_hang_when_engine_dead(tmp_path):
+    manager = make_manager(tmp_path)
+    dead = threading.Thread(target=lambda: None)
+    dead.start()
+    dead.join()
+    manager._thread = dead
+
+    async def run():
+        manager._loop = asyncio.get_running_loop()
+        baseline = await asyncio.wait_for(
+            manager.add_seed_torrent("a" * 40, b"x", make_listing()), 2
+        )
+        assert baseline is None
+        removed = await asyncio.wait_for(
+            manager.remove_seed_torrent("a" * 40, cleanup=False), 2
+        )
+        assert removed is False
+
+    asyncio.run(run())
+
+
+def test_teardown_clears_seed_handles_and_forgets(tmp_path):
+    manager = make_manager(tmp_path)
+
+    class _FakeSeeder:
+        def __init__(self):
+            self.forgotten = []
+
+        def forget(self, infohash):
+            self.forgotten.append(infohash)
+
+    async def run():
+        manager._loop = asyncio.get_running_loop()
+        manager.seeder = _FakeSeeder()
+        manager._seed_handles["a" * 40] = object()
+        manager._seed_totals["a" * 40] = 100
+        manager._seed_baselines["a" * 40] = 0
+        session = SimpleNamespace(
+            removed=[],
+            remove_torrent=lambda h: session.removed.append(h),
+            pause=lambda: None,
+            abort=lambda: None,
+        )
+
+        manager._teardown_session(session, None)
+        await asyncio.sleep(0)  # let call_soon_threadsafe callbacks run
+
+        assert manager._seed_handles == {}
+        assert manager._seed_totals == {}
+        assert manager._seed_baselines == {}
+        assert manager.seeder.forgotten == ["a" * 40]
+
+    asyncio.run(run())
