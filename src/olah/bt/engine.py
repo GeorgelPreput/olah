@@ -1153,6 +1153,16 @@ class BtManager:
                 os.remove(self.resume_path(infohash))
             except OSError:
                 pass
+            # Drop verified index entries pointing at the deleted data/manifests
+            # (cleanup=False keeps them for resume/serving).
+            with self._state_lock:
+                stale = [
+                    key
+                    for key, entry in self._verified.items()
+                    if entry.get("infohash_v1") == infohash
+                ]
+                for key in stale:
+                    self._verified.pop(key, None)
         return True
 
     def _wake_deferred_children(self) -> None:

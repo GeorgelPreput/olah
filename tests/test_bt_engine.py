@@ -947,6 +947,48 @@ def test_seed_tick_stops_at_target_and_drops_snapshot(tmp_path):
     assert all(j["state"] != "seeding" for j in manager.status()["jobs"])
 
 
+def test_seed_cleanup_drops_stale_verified_entries(tmp_path):
+    """P2-a: cleanup=True pops the torrent's _verified entries (data is gone);
+    cleanup=False keeps entry/manifest/data for resume/serving; siblings are
+    unaffected either way."""
+    manager = make_manager(tmp_path)
+    ih = "4" * 40
+    sibling = "5" * 40
+    Path(manager.torrents_dir(ih)).mkdir(parents=True)
+    (Path(manager.torrents_dir(ih)) / "model.bin").write_bytes(b"x" * 100)
+    ctx = make_ctx()
+    sib_ctx = make_ctx("sibling.safetensors")
+    manager._verified[ctx.dedup_key()] = _verified_entry(manager, ih, ctx)
+    manager._verified[sib_ctx.dedup_key()] = _verified_entry(manager, sibling, sib_ctx)
+
+    class _Session:
+        def add_torrent(self, atp):
+            return _SeedHandle()
+
+        def remove_torrent(self, handle):
+            pass
+
+    manager._start_seed(_Session(), _FakeAddLt(), ih, b"t", None)
+
+    # cleanup=False: entry, manifest and data survive for resume/serving.
+    assert manager._remove_seed_handle(_Session(), _FakeAddLt(), ih, cleanup=False)
+    assert manager._verified[ctx.dedup_key()]["infohash_v1"] == ih
+    assert os.path.exists(manager.verified_manifest_path(ih, ctx))
+    assert os.path.exists(manager.torrents_dir(ih))
+
+    # cleanup=True: verified entries for this infohash are popped.
+    manager._start_seed(_Session(), _FakeAddLt(), ih, b"t", None)
+    assert manager._remove_seed_handle(_Session(), _FakeAddLt(), ih, cleanup=True)
+    assert ctx.dedup_key() not in manager._verified
+    assert manager.get_verified(ctx) is None
+    assert not os.path.exists(manager.verified_manifest_path(ih, ctx))
+    assert not os.path.exists(manager.torrents_dir(ih))
+
+    # Sibling infohash entries are untouched.
+    assert manager._verified[sib_ctx.dedup_key()]["infohash_v1"] == sibling
+    assert os.path.exists(manager.verified_manifest_path(sibling, sib_ctx))
+
+
 def test_negative_cache_exact_key(tmp_path):
     manager = make_manager(tmp_path)
     listing = make_listing()
