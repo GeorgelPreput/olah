@@ -628,6 +628,50 @@ def test_sha_mismatch_cleans_dir_without_live_state(tmp_path):
     assert ih not in manager._torrent_jobs
 
 
+def test_sha_mismatch_live_handle_prevents_dir_removal(tmp_path):
+    """P2-3: a live job handle (seeding) keeps the torrent data dir alive."""
+    manager = make_manager(tmp_path)
+    ih = "5" * 40
+    job = TorrentJob(ih, make_listing(ih), b"")
+    child = FetchChild(make_ctx("a.bin"), job.listing, b"", generation=0)
+    job.active = child
+    job.handle = SimpleNamespace()  # live seed/fetch handle
+    manager._torrent_jobs[ih] = job
+    manager._interest[child.ctx.dedup_key()] = 1
+    data_dir = manager.torrents_dir(ih)
+    os.makedirs(data_dir, exist_ok=True)
+    open(os.path.join(data_dir, "a.bin"), "w").close()
+
+    manager._handle_sha_mismatch(_RemoveSession(), None, job, child, "sha mismatch")
+
+    # Offending file still deleted, but the data dir and the live job
+    # (handle attached) survive instead of being torn down.
+    assert not os.path.exists(os.path.join(data_dir, "a.bin"))
+    assert os.path.exists(data_dir)
+    assert ih in manager._torrent_jobs
+    assert child.ctx.dedup_key() not in manager._interest
+
+
+def test_sha_mismatch_seed_handle_only_prevents_dir_removal(tmp_path):
+    """P2-3: a registered seed handle alone keeps the data dir alive."""
+    manager = make_manager(tmp_path)
+    ih = "5" * 40
+    job = TorrentJob(ih, make_listing(ih), b"")
+    child = FetchChild(make_ctx("a.bin"), job.listing, b"", generation=0)
+    job.active = child
+    manager._torrent_jobs[ih] = job
+    manager._seed_handles[ih] = SimpleNamespace()
+    manager._interest[child.ctx.dedup_key()] = 1
+    data_dir = manager.torrents_dir(ih)
+    os.makedirs(data_dir, exist_ok=True)
+    open(os.path.join(data_dir, "a.bin"), "w").close()
+
+    manager._handle_sha_mismatch(_RemoveSession(), None, job, child, "sha mismatch")
+
+    assert not os.path.exists(os.path.join(data_dir, "a.bin"))
+    assert os.path.exists(data_dir)
+
+
 def test_job_with_queued_sibling_not_retired(tmp_path):
     """P2-2: retirement must not fire while queued work remains."""
     manager = make_manager(tmp_path)
