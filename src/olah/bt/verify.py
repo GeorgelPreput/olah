@@ -17,6 +17,7 @@ manifest that still validates against the on-disk file.
 import hashlib
 import json
 import os
+import re
 import threading
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -35,6 +36,9 @@ _WINDOWS_RESERVED = {
 
 # libtorrent file flags bit for a pad file (BEP-47).
 LT_FLAG_PAD_FILE = 1
+
+# BEP-47 pad basename: bare `<len>` or indexed `<n>-<len>` (both all digits).
+_PAD_NAME_RE = re.compile(r"^(?:\d+-)?\d+$")
 
 
 class PathSafetyError(Exception):
@@ -84,13 +88,19 @@ def validate_relative_path(rel_path: str) -> str:
 
 
 def is_pad_entry(path: str, flags: int) -> bool:
-    """True only for standard BEP-47 pad entries: attr 'p', path .pad/<n>-<len>."""
-    if not (flags & LT_FLAG_PAD_FILE):
-        return False
+    """True for BEP-47 pad entries, matched from the end of the path.
+
+    Real libtorrent ``fs.file_path(i)`` paths carry the torrent root dir
+    (``<root>/.pad/252105``), and pad basenames are bare ``<len>`` or
+    indexed ``<n>-<len>`` (some creators omit the 'p' attribute, so the
+    path shape decides, not the flag). Anything else — normal files,
+    ``.pad`` lookalikes like ``.pad/weird`` or ``x/.pad/weird`` — is not a
+    pad and keeps going through strict path-safety validation.
+    """
     parts = path.split("/")
-    if len(parts) == 2 and parts[0] == ".pad" and "-" in parts[1]:
-        return True
-    return False
+    if len(parts) < 2 or parts[-2] != ".pad":
+        return False
+    return _PAD_NAME_RE.match(parts[-1]) is not None
 
 
 def hf_relative_path(torrent_path: str, root_name: str) -> str:

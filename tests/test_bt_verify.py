@@ -74,13 +74,24 @@ def test_reserved_names_checked_case_insensitively():
         validate_relative_path("cOn/x")
 
 
-def test_pad_entries_only_standard_shape():
+def test_pad_entries_accept_bep47_shapes_with_or_without_root():
+    # BEP-47 canonical: .pad/<n>-<len>. Also bare .pad/<len>, with or without
+    # the torrent root dir prefix (real libtorrent fs.file_path(i) form).
     assert bt_verify.is_pad_entry(".pad/0-1234", bt_verify.LT_FLAG_PAD_FILE)
+    assert bt_verify.is_pad_entry(".pad/252105", 0)
+    assert bt_verify.is_pad_entry("root/.pad/252105", 1)
+    assert bt_verify.is_pad_entry("root/.pad/1-252105", 0)
+    assert bt_verify.is_pad_entry("a/b/.pad/64", 0)
+    # Lookalikes are not pads: strict validation still applies to them.
     assert not bt_verify.is_pad_entry(".pad/weird", bt_verify.LT_FLAG_PAD_FILE)
-    assert not bt_verify.is_pad_entry("x/.pad/0-1234", bt_verify.LT_FLAG_PAD_FILE)
-    # Flag missing -> not a pad entry (and the .pad/ path still validates as a
-    # normal path only if safe).
-    assert not bt_verify.is_pad_entry(".pad/0-1234", 0)
+    assert not bt_verify.is_pad_entry("x/.pad/weird", 0)
+    assert not bt_verify.is_pad_entry("foo/bar", 0)
+    assert not bt_verify.is_pad_entry(".padfoo/123", 0)
+    assert not bt_verify.is_pad_entry(".pad/123/x", 0)
+    assert not bt_verify.is_pad_entry(".PAD/123", 0)
+    assert not bt_verify.is_pad_entry("x/.pad/-1", 0)
+    # A flagged non-pad-shaped path must not bypass strict path validation.
+    assert not bt_verify.is_pad_entry("../evil", bt_verify.LT_FLAG_PAD_FILE)
 
 
 def test_validate_torrent_entries_duplicates_and_collisions(tmp_path):
@@ -104,6 +115,21 @@ def test_validate_torrent_entries_duplicates_and_collisions(tmp_path):
     # File vs folder collision.
     with pytest.raises(PathSafetyError):
         validate_torrent_entries([("a/b.bin", 1, 0), ("a", 1, 0)], str(save))
+
+
+def test_validate_torrent_entries_skips_root_prefixed_pads(tmp_path):
+    save = tmp_path / "t"
+    save.mkdir()
+    entries = [
+        ("root/README.md", 10, 0),
+        ("root/.pad/252105", 252105, bt_verify.LT_FLAG_PAD_FILE),
+        ("root/.pad/1-252105", 252105, 0),
+        ("root/model.bin", 10, 0),
+    ]
+    assert validate_torrent_entries(entries, str(save)) == ["root/README.md", "root/model.bin"]
+    # A flagged traversal path is never a pad: strict rejection preserved.
+    with pytest.raises(PathSafetyError):
+        validate_torrent_entries([("../evil", 1, bt_verify.LT_FLAG_PAD_FILE)], str(save))
 
 
 def test_validate_torrent_entries_containment(tmp_path):
