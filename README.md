@@ -269,7 +269,9 @@ Toggle in the dashboard (persisted, `POST /api/settings/bt`), or via environment
 TOML keys (section `[basic]`): `bt-data-path` (default `./bt-data`, stored **outside** `repos-path`
 so cache eviction never touches it), `bt-max-size`, `bt-listen-port` (default `6881`), `bt-dht`,
 `bt-sources` (default `"pirateface,openface"`), `bt-catalog-ttl`, `bt-negative-ttl`,
-`bt-seed-scan-interval`, `bt-seed-cleanup`, `bt-settings-writable`, `bt-worker-grace`.
+`bt-seed-scan-interval`, `bt-seed-cleanup`, `bt-settings-writable`, `bt-worker-grace`,
+`bt-fetch-timeout` (default `300`: seconds without download progress before a stalled active
+fetch is failed as transient and retried later; progress resets the window, `0` disables).
 
 Status/controls: `GET /api/settings/bt` and the dashboard section. No auth is applied to these
 settings (assume a protected reverse proxy); set `bt-settings-writable = false` to make them

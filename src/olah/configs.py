@@ -128,6 +128,11 @@ class OlahConfig(object):
         self.bt_negative_ttl: int = 86400
         self.bt_seed_scan_interval: int = 300
         self.bt_seed_cleanup: bool = True
+        # Seconds an active fetch child may see NO download progress before it
+        # is failed as transient (a dead swarm must never wedge the per-torrent
+        # queue and leak interest refcounts forever). Progress resets the
+        # window, so slow-but-alive swarms are never cut off. 0 disables it.
+        self.bt_fetch_timeout: int = 300
         # No auth on BT settings by design (protected reverse proxy assumed);
         # operators may flip this to make the settings API read-only (403).
         self.bt_settings_writable: bool = True
@@ -227,6 +232,7 @@ class OlahConfig(object):
             self.bt_negative_ttl = basic.get("bt-negative-ttl", self.bt_negative_ttl)
             self.bt_seed_scan_interval = basic.get("bt-seed-scan-interval", self.bt_seed_scan_interval)
             self.bt_seed_cleanup = basic.get("bt-seed-cleanup", self.bt_seed_cleanup)
+            self.bt_fetch_timeout = basic.get("bt-fetch-timeout", self.bt_fetch_timeout)
             self.bt_settings_writable = basic.get("bt-settings-writable", self.bt_settings_writable)
             self.bt_worker_grace = basic.get("bt-worker-grace", self.bt_worker_grace)
 

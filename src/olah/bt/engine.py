@@ -87,6 +87,12 @@ class TorrentJob:
         self.resume_bytes: Optional[bytes] = None
         self.error: Optional[str] = None
         self.generation = 0
+        # Stall timer for the active fetch child (engine thread only):
+        # monotonic timestamp of the last observed download progress, and the
+        # progress snapshot itself (None = no baseline yet). Cleared whenever
+        # the child leaves the active slot.
+        self.active_since: Optional[float] = None
+        self.active_progress: Optional[int] = None
         # Seed handle separation (PR2 uses this gate).
         self.seed_blocked_reason: Optional[str] = None
 
@@ -816,6 +822,7 @@ class BtManager:
             if alert is not None:
                 for a in session.pop_alerts():
                     self._handle_alert(session, lt, a)
+            self._fetch_timeout_tick(session, lt)
             now = time.monotonic()
             if now - last_multi_check > 5.0:
                 last_multi_check = now
@@ -962,6 +969,9 @@ class BtManager:
         handle.resume()
         job.handle = handle
         job.state = TorrentJobState.FETCHING
+        # Stall timer starts now; the first tick records the progress baseline.
+        job.active_since = time.monotonic()
+        job.active_progress = None
 
     def _handle_alert(self, session, lt, alert) -> None:
         try:
@@ -1072,6 +1082,39 @@ class BtManager:
         job.handle = None
         job.state = TorrentJobState.REMOVING
         self._finish_child(job, child, ok=False)
+
+    def _fetch_timeout_tick(self, session, lt) -> None:
+        """Fail active fetch children stalled past bt_fetch_timeout seconds.
+
+        A dead swarm would otherwise keep the child active forever: sibling
+        children never progress and the interest refcount leaks. Download
+        progress resets the window, so slow-but-alive swarms are never cut
+        off. Runs each session-loop pass (~1s), never blocking. Failure is
+        transient: _fail_child removes the handle (files kept), releases the
+        interest refcount and schedules the next child; no negative cache.
+        """
+        timeout = int(getattr(self._config, "bt_fetch_timeout", 300))
+        if timeout <= 0:
+            return
+        now = time.monotonic()
+        for job in list(self._torrent_jobs.values()):
+            child = job.active
+            if child is None or job.state != TorrentJobState.FETCHING or job.handle is None:
+                continue
+            try:
+                progress = int(job.handle.status().total_payload_download)
+            except Exception:
+                continue  # status unreadable this pass; retry next tick
+            if job.active_progress is None or progress > job.active_progress:
+                job.active_progress = progress
+                job.active_since = now
+                continue
+            if now - job.active_since > timeout:
+                logger.warning(
+                    f"BT fetch stalled for {job.infohash_v1}:{child.ctx.file_path}: "
+                    f"no download progress for {timeout}s; failing child (transient)"
+                )
+                self._fail_child(session, job, child, f"fetch stalled: no download progress for {timeout}s")
 
     def _hash_child_file(self, job: TorrentJob, child: FetchChild) -> Dict[str, Any]:
         """Hash the downloaded file from the exact disk path libtorrent wrote.
@@ -1187,6 +1230,8 @@ class BtManager:
             else:
                 self._interest[key] = count
         job.active = None
+        job.active_since = None
+        job.active_progress = None
         job.state = TorrentJobState.DONE if ok else TorrentJobState.FAILED
         if job.children:
             # FIFO: the next file child activates on the engine thread, where
