@@ -1039,11 +1039,16 @@ class BtManager:
     # definitively removed, and every non-pad file is verified on disk.
 
     def _start_seed(self, session, lt, infohash: str, torrent_bytes: bytes, listing) -> Optional[int]:
-        if infohash in self._seed_handles:
-            return None  # already seeding
-        # Drain rule: no fetch handle / queued / active children for this infohash.
-        job = self._torrent_jobs.get(infohash)
-        if job is not None and (job.handle is not None or job.children or job.active is not None):
+        with self._state_lock:
+            if infohash in self._seed_handles:
+                return None  # already seeding
+            # Drain rule: no fetch handle / queued / active children for this infohash.
+            job = self._torrent_jobs.get(infohash)
+            if job is not None and (job.handle is not None or job.children or job.active is not None):
+                blocked = True
+            else:
+                blocked = False
+        if blocked:
             logger.info(f"BT seeding: fetch work pending for {infohash}; seed handle blocked")
             return None
         save_path = self.torrents_dir(infohash)
@@ -1082,8 +1087,6 @@ class BtManager:
         except Exception:
             total = 0
         handle.resume()
-        self._seed_handles[infohash] = handle
-        self._seed_totals[infohash] = total
         # all_time_upload is cumulative for the handle's lifetime; with
         # restored resume data it carries the pre-restart count, so the
         # baseline taken right after add is restart-consistent.
@@ -1092,15 +1095,19 @@ class BtManager:
             baseline = int(handle.status().all_time_upload)
         except Exception:
             pass
-        self._seed_baselines[infohash] = baseline
+        with self._state_lock:
+            self._seed_handles[infohash] = handle
+            self._seed_totals[infohash] = total
+            self._seed_baselines[infohash] = baseline
         return baseline
 
     def _remove_seed_handle(self, session, lt, infohash: str, cleanup: bool) -> bool:
-        handle = self._seed_handles.pop(infohash, None)
-        if handle is None:
-            return False
-        self._seed_totals.pop(infohash, None)
-        self._seed_baselines.pop(infohash, None)
+        with self._state_lock:
+            handle = self._seed_handles.pop(infohash, None)
+            if handle is None:
+                return False
+            self._seed_totals.pop(infohash, None)
+            self._seed_baselines.pop(infohash, None)
         try:
             session.remove_torrent(handle)
         except Exception:
@@ -1126,30 +1133,37 @@ class BtManager:
         every pass, so a missed/racing removal alert cannot leave a job
         queued forever (P1-5).
         """
-        for job in list(self._torrent_jobs.values()):
-            if (
-                job.active is None
+        with self._state_lock:
+            due = [
+                job.infohash_v1
+                for job in self._torrent_jobs.values()
+                if job.active is None
                 and job.children
                 and job.infohash_v1 not in self._seed_handles
-            ):
-                self._cmd_queue.put(("activate_next", job.infohash_v1))
+            ]
+        for infohash in due:
+            self._cmd_queue.put(("activate_next", infohash))
 
     def _seed_tick(self, session, lt) -> None:
         """~5s monitor: ratio targets, toggle-off, manual/ratio stops."""
-        if not self._seed_handles:
+        with self._state_lock:
+            pairs = list(self._seed_handles.items())
+        if not pairs:
             return
         try:
             use_bt, seed_ratio, _ = self.settings.effective()
         except ValueError:
             return
         if not use_bt or seed_ratio == 0:
-            for infohash in list(self._seed_handles.keys()):
+            for infohash, _handle in pairs:
                 if self._remove_seed_handle(session, lt, infohash, cleanup=False):
                     self._loop.call_soon_threadsafe(self._on_seed_stopped, infohash)
             return
         cleanup = bool(getattr(self._config, "bt_seed_cleanup", True))
-        for infohash, handle in list(self._seed_handles.items()):
-            total = self._seed_totals.get(infohash, 0)
+        for infohash, handle in pairs:
+            with self._state_lock:
+                total = self._seed_totals.get(infohash, 0)
+                baseline = self._seed_baselines.get(infohash, 0)
             if total <= 0:
                 continue
             try:
