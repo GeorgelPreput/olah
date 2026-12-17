@@ -13,6 +13,7 @@ provides the real cache behavior.
 """
 
 import asyncio
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -30,7 +31,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from olah.bt.seeder import Seeder, _cache_complete, _cache_sha256_from_meta  # noqa: E402
+from olah.bt.seeder import Seeder, _cache_complete, _cache_sha256_from_meta, _stat_sync  # noqa: E402
 from olah.cache.olah_cache import OlahCache  # noqa: E402
 from olah.configs import OlahConfig  # noqa: E402
 from olah.bt.models import BtFileContext, TorrentFile, TorrentListing  # noqa: E402
@@ -903,3 +904,137 @@ async def test_scan_prefers_manager_io_executor(tmp_path):
     finally:
         executor.shutdown(wait=True)
     assert seen["thread"].startswith("olah-bt-io")
+
+
+# ---------------------------------------------------------------------------
+# P1-A: all heavy seeder work (prepare/parse/stats/cleanup) off the loop
+# ---------------------------------------------------------------------------
+
+class RecordingExecutor(concurrent.futures.ThreadPoolExecutor):
+    """Records every fn submitted, to prove _run_io routes through it."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.submitted = []
+
+    def submit(self, fn, *args, **kwargs):
+        self.submitted.append(fn)
+        return super().submit(fn, *args, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_maybe_seed_prepare_does_not_starve_event_loop(tmp_path):
+    """A blocking engine._prepare_torrent must run off-loop (P1-A)."""
+    manager = FakeManager(tmp_path)
+
+    def slow_prepare(listing, torrent_bytes, ctx):
+        time.sleep(0.5)
+        return None
+
+    manager._prepare_torrent = slow_prepare
+    seeder = _seeder(manager)
+    (result, beats) = await _run_with_heartbeat(
+        seeder._maybe_seed(make_listing(), b"t", [], seed_ratio=1)
+    )
+    assert result is False
+    # Heartbeat kept ticking while prepare blocked a worker thread.
+    assert len(beats) >= 5
+
+
+@pytest.mark.asyncio
+async def test_maybe_seed_torrent_parse_does_not_starve_event_loop(tmp_path):
+    """A blocking torrent parse must run off-loop via _run_io (P1-A); no
+    per-call executor may block the loop on .result()."""
+    manager = FakeManager(tmp_path)
+    manager.prepared = ("1" * 40, -1, None)
+    seeder = _seeder(manager)
+
+    def slow_parse(engine, tb):
+        time.sleep(0.5)
+        return None
+
+    seeder._torrent_paths = slow_parse
+    (result, beats) = await _run_with_heartbeat(
+        seeder._maybe_seed(make_listing(), b"t", [], seed_ratio=1)
+    )
+    assert result is False
+    assert len(beats) >= 5
+
+
+@pytest.mark.asyncio
+async def test_rehydrate_files_intact_does_not_starve_event_loop(tmp_path):
+    """A blocking _files_intact stat walk must run off-loop (P1-A)."""
+    manager = FakeManager(tmp_path)
+    manager.prepared = ("1" * 40, -1, None)
+    manager.providers = {"pirateface": FakeProvider()}
+    seeder = _seeder(manager)
+    seeder._state = _seed_entry()
+    seeder._torrent_paths = lambda engine, tb: _intact_seed_file(manager)
+    original = seeder._files_intact
+
+    def slow(entries, save_path):
+        time.sleep(0.5)
+        return original(entries, save_path)
+
+    seeder._files_intact = slow
+    (result, beats) = await _run_with_heartbeat(seeder.scan())
+    assert result is None
+    assert len(beats) >= 5
+    # Rehydration still completed on the slow path.
+    assert manager.seeded == ["1" * 40]
+
+
+@pytest.mark.asyncio
+async def test_cleanup_failed_attempt_does_not_starve_event_loop(tmp_path, monkeypatch):
+    """Blocking created-files cleanup (os.remove/rmdir walk) must run
+    off-loop (P1-A). Patches the blocking syscall itself, so a sync cleanup
+    on the loop stalls the heartbeat while a dispatched one cannot."""
+    payload = b"hello world payload"
+    ctx = _materialize_ctx(tmp_path, payload, SHA)
+    manager = FakeManager(tmp_path)
+    manager.prepared = ("1" * 40, -1, None)
+    manager.add_seed_result = None  # engine defers -> cleanup path
+    seeder = _seeder(manager)
+    seeder._torrent_paths = lambda engine, tb: (
+        [("model.bin", len(payload), 0)], manager.torrents_dir("1" * 40), "model.bin",
+    )
+
+    real_remove = os.remove
+
+    def slow_remove(path, *args, **kwargs):
+        time.sleep(0.5)
+        return real_remove(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "remove", slow_remove)
+    (result, beats) = await _run_with_heartbeat(
+        seeder._maybe_seed(make_listing(), b"t", [ctx], seed_ratio=1)
+    )
+    assert result is False
+    assert len(beats) >= 5
+    assert not (Path(manager.torrents_dir("1" * 40)) / "model.bin").exists()
+
+
+@pytest.mark.asyncio
+async def test_maybe_seed_heavy_work_uses_manager_io_executor(tmp_path):
+    """P1-A: prepare/parse/stats/materialize run on the manager's bounded
+    I/O executor (no per-call ThreadPoolExecutor anywhere)."""
+    payload = b"hello world payload"
+    ctx = _materialize_ctx(tmp_path, payload, SHA)
+    manager = FakeManager(tmp_path)
+    manager.prepared = ("1" * 40, -1, None)
+    manager.add_seed_result = 1
+    executor = RecordingExecutor(max_workers=1)
+    manager._io_executor = executor
+    seeder = _seeder(manager)
+    seeder._torrent_paths = lambda engine, tb: (
+        [("model.bin", len(payload), 0)], manager.torrents_dir("1" * 40), "model.bin",
+    )
+    try:
+        seeded = await seeder._maybe_seed(make_listing(), b"t", [ctx], seed_ratio=1)
+    finally:
+        executor.shutdown(wait=True)
+    assert seeded is True
+    assert manager._prepare_torrent in executor.submitted
+    assert seeder._torrent_paths in executor.submitted
+    assert _stat_sync in executor.submitted
+    assert seeder._materialize_from_cache_sync in executor.submitted

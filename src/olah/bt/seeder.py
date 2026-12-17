@@ -288,16 +288,16 @@ class Seeder:
             return "stale"
         engine = self._manager
         try:
-            prepared = engine._prepare_torrent(listing, torrent_bytes, None)
+            prepared = await self._run_io(engine._prepare_torrent, listing, torrent_bytes, None)
         except Exception:
             return "stale"
         if prepared is None or prepared[0] != infohash:
             return "stale"
-        ti_paths = self._torrent_paths(engine, torrent_bytes)
+        ti_paths = await self._run_io(self._torrent_paths, engine, torrent_bytes)
         if ti_paths is None:
             return "stale"
         entries, save_path, _root = ti_paths
-        if not self._files_intact(entries, save_path):
+        if not await self._run_io(self._files_intact, entries, save_path):
             return "stale"
         baseline = await engine.add_seed_torrent(infohash, torrent_bytes, listing)
         if baseline is None:
@@ -374,11 +374,11 @@ class Seeder:
         Returns True when a seed handle was added.
         """
         engine = self._manager
-        prepared = engine._prepare_torrent(listing, torrent_bytes, None)
+        prepared = await self._run_io(engine._prepare_torrent, listing, torrent_bytes, None)
         if prepared is None:
             return False
         infohash_v1, _target_index, _target_full_rel = prepared
-        ti_paths = self._torrent_paths(engine, torrent_bytes)
+        ti_paths = await self._run_io(self._torrent_paths, engine, torrent_bytes)
         if ti_paths is None:
             return False
         entries, save_path, root_name = ti_paths
@@ -412,7 +412,7 @@ class Seeder:
                 # HF-origin: materialize into the BT dir with streaming SHA verify.
                 # rel_path is the full disk-relative path libtorrent writes.
                 final_path = os.path.join(save_path, *rel_path.split("/"))
-                pre_existed = os.path.exists(final_path) and os.path.getsize(final_path) == size
+                pre_existed = await self._run_io(_stat_sync, final_path, size)
                 if not await self._materialize_from_cache(ctx, infohash_v1, rel_path, size, expected):
                     ok = False
                     break
@@ -421,11 +421,11 @@ class Seeder:
             else:
                 # Must already exist as a verified swarm-origin copy.
                 file_path = os.path.join(save_path, *rel_path.split("/"))
-                if not os.path.exists(file_path):
+                if not await self._run_io(_stat_sync, file_path, None):
                     ok = False
                     break
         if not ok:
-            self._cleanup_failed_attempt(save_path, infohash_v1, created)
+            await self._cleanup_failed_attempt(save_path, infohash_v1, created)
             return False
 
         # All files verified/materialized: separate seed handle, seed_mode flag
@@ -435,7 +435,7 @@ class Seeder:
         if baseline is None:
             # Already seeding / fetch work pending / engine down: the data may
             # be shared with live state, so preserve it (P1-2).
-            self._cleanup_failed_attempt(save_path, infohash_v1, created)
+            await self._cleanup_failed_attempt(save_path, infohash_v1, created)
             return False
         self._state[infohash_v1] = {
             "origin": "hf" if any(c.file_path in cache_by_path for c in ctxs) else "swarm",
@@ -453,8 +453,31 @@ class Seeder:
         return True
 
     def _torrent_paths(self, engine, torrent_bytes: bytes):
-        """Parse torrent entries via the module helper (tests patch this)."""
-        return _torrent_paths(engine, torrent_bytes)
+        """Parse torrent entries + save_path + root name.
+
+        Blocking libtorrent work: callers dispatch this via _run_io so it
+        never runs on the event loop. Tests patch this method with a sync
+        callable returning (entries, save_path, root_name); entries are
+        disk-relative paths (root-name prefixed for multi-file torrents).
+        """
+        try:
+            import libtorrent as lt
+
+            ti = lt.torrent_info(bytes(torrent_bytes))
+            fs = ti.files()
+            entries = []
+            for i in range(fs.num_files()):
+                flags = 0
+                try:
+                    flags = int(fs.file_flags(i))
+                except Exception:
+                    flags = int(getattr(fs.file_flags(i), "value", 0))
+                entries.append((fs.file_path(i), fs.file_size(i), flags))
+            root_name = str(ti.name())
+            return entries, engine.torrents_dir(str(ti.info_hash()).lower()), root_name
+        except Exception as e:
+            logger.warning(f"BT seeding: torrent parse failed: {e}")
+            return None
 
     async def _materialize_from_cache(
         self, ctx: BtFileContext, infohash_v1: str, rel_path: str, size: int, expected_sha: str = ""
@@ -534,7 +557,7 @@ class Seeder:
 
     # ------------------------------------------------------- budget/cleanup
 
-    def _cleanup_failed_attempt(self, save_path: str, infohash_v1: str, created: List[str]) -> None:
+    async def _cleanup_failed_attempt(self, save_path: str, infohash_v1: str, created: List[str]) -> None:
         """P1-2: never rmtree the torrent dir; live engine state owns shared data.
 
         When a fetch job/child, seed handle, or verified manifest exists for
@@ -546,6 +569,9 @@ class Seeder:
         if check is not None and check(infohash_v1):
             logger.info(f"BT seeding: preserving data for {infohash_v1}; live engine state")
             return
+        await self._run_io(self._cleanup_failed_attempt_sync, save_path, created)
+
+    def _cleanup_failed_attempt_sync(self, save_path: str, created: List[str]) -> None:
         for path in created:
             try:
                 os.remove(path)
@@ -699,35 +725,16 @@ def _iter_stream_sync(cache: OlahCache, size: int, chunk: int = 1024 * 1024):
         blk += 1
 
 
-def _torrent_paths(engine, torrent_bytes: bytes):
-    """Parse torrent entries + save_path + root name without libtorrent on the loop.
+def _stat_sync(path: str, size: Optional[int]) -> bool:
+    """Blocking existence/size stat; runs off-loop via _run_io.
 
-    Returns (entries, save_path, root_name); entries are disk-relative paths
-    (root-name prefixed for multi-file torrents).
+    size=None checks existence only; otherwise the file must exist with the
+    exact byte size.
     """
-    import concurrent.futures
-
-    def parse():
-        import libtorrent as lt
-
-        ti = lt.torrent_info(bytes(torrent_bytes))
-        fs = ti.files()
-        entries = []
-        for i in range(fs.num_files()):
-            flags = 0
-            try:
-                flags = int(fs.file_flags(i))
-            except Exception:
-                flags = int(getattr(fs.file_flags(i), "value", 0))
-            entries.append((fs.file_path(i), fs.file_size(i), flags))
-        root_name = str(ti.name())
-        return entries, engine.torrents_dir(str(ti.info_hash()).lower()), root_name
-
     try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            return pool.submit(parse).result(timeout=30)
-    except Exception as e:
-        logger.warning(f"BT seeding: torrent parse failed: {e}")
-        return None
+        st = os.stat(path)
+    except OSError:
+        return False
+    return size is None or st.st_size == size
 
 
