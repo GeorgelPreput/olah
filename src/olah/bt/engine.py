@@ -58,6 +58,20 @@ class TorrentJobState:
     FAILED = "failed"
 
 
+# API-facing job state names (plan §4). FLUSHING/SAVING_RESUME/REMOVING are
+# sub-second post-verification finalization steps, reported as "verifying".
+_API_JOB_STATES = {
+    TorrentJobState.ADDING: "fetching",
+    TorrentJobState.FETCHING: "fetching",
+    TorrentJobState.VERIFYING: "verifying",
+    TorrentJobState.FLUSHING: "verifying",
+    TorrentJobState.SAVING_RESUME: "verifying",
+    TorrentJobState.REMOVING: "verifying",
+    TorrentJobState.DONE: "verified_warm",
+    TorrentJobState.FAILED: "failed",
+}
+
+
 class FetchChild:
     def __init__(self, ctx: BtFileContext, listing: TorrentListing, torrent_bytes: bytes, generation: int) -> None:
         self.ctx = ctx
@@ -139,6 +153,9 @@ class BtManager:
         # Counters.
         self._uploaded_bytes = 0
         self._downloaded_bytes = 0
+        # Cached bt-data folder size, refreshed by the session thread (the
+        # synchronous walk must never run on the event loop for status()).
+        self._bt_data_bytes = 0
 
         # Worker registry / owner lock.
         self._worker_id = str(uuid.uuid4())
@@ -718,8 +735,9 @@ class BtManager:
     # ------------------------------------------------------------- status
 
     def status(self) -> Dict[str, Any]:
-        # Snapshot under the lock; the folder-size walk (filesystem I/O) runs
-        # after it is released so a long walk never stalls the engine thread.
+        # Pure in-memory snapshot: job states are normalized to the API-facing
+        # names (plan §4) and bt_data_bytes is the session-thread-cached size,
+        # so a status read never walks the filesystem (never blocks the loop).
         with self._state_lock:
             jobs = []
             for job in self._torrent_jobs.values():
@@ -729,15 +747,31 @@ class BtManager:
                     files.append(child.ctx.file_path)
                 for c in list(job.children):
                     files.append(c.ctx.file_path)
-                jobs.append({"infohash": job.infohash_v1, "state": job.state, "files": files})
+                jobs.append(
+                    {
+                        "infohash": job.infohash_v1,
+                        "state": _API_JOB_STATES.get(job.state, job.state),
+                        "files": files,
+                    }
+                )
             snapshot = {
                 "torrents_active": len(self._torrent_jobs),
                 "uploaded_bytes": self._uploaded_bytes,
                 "downloaded_bytes": self._downloaded_bytes,
+                "bt_data_bytes": self._bt_data_bytes,
                 "jobs": jobs,
             }
-        snapshot["bt_data_bytes"] = self._bt_data_size()
         return snapshot
+
+    def _refresh_bt_data_bytes(self) -> None:
+        """Folder walk on the session thread only (5s cadence, _session_main)."""
+        try:
+            size = self._bt_data_size()
+        except Exception:
+            logger.exception("BT data size refresh failed")
+            return
+        with self._state_lock:
+            self._bt_data_bytes = size
 
     def _bt_data_size(self) -> int:
         from olah.utils.disk_utils import get_folder_size
@@ -837,6 +871,7 @@ class BtManager:
         session.apply_settings({lt.settings_pack.alert_mask: int(alert_mask)})
 
         last_multi_check = 0.0
+        last_size_check = 0.0
         while True:
             # Commands first (non-blocking).
             while True:
@@ -857,6 +892,9 @@ class BtManager:
                     self._handle_alert(session, lt, a)
             self._fetch_timeout_tick(session, lt)
             now = time.monotonic()
+            if now - last_size_check > 5.0:
+                last_size_check = now
+                self._refresh_bt_data_bytes()
             if now - last_multi_check > 5.0:
                 last_multi_check = now
                 if not self._only_fresh_worker():

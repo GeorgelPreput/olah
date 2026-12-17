@@ -542,6 +542,51 @@ def test_status_shape(tmp_path):
     assert "writable" in api and "available" in api
 
 
+def test_status_normalizes_job_states(tmp_path):
+    manager = make_manager(tmp_path)
+    job, c1, _ = _job_with_children()
+    job.children.remove(c1)
+    job.active = c1
+    manager._torrent_jobs[job.infohash_v1] = job
+    cases = {
+        TorrentJobState.ADDING: "fetching",
+        TorrentJobState.FETCHING: "fetching",
+        TorrentJobState.VERIFYING: "verifying",
+        TorrentJobState.FLUSHING: "verifying",
+        TorrentJobState.SAVING_RESUME: "verifying",
+        TorrentJobState.REMOVING: "verifying",
+        TorrentJobState.DONE: "verified_warm",
+        TorrentJobState.FAILED: "failed",
+    }
+    for internal, api_name in cases.items():
+        job.state = internal
+        assert manager.status()["jobs"][0]["state"] == api_name
+
+
+def test_status_does_not_walk_filesystem(tmp_path, monkeypatch):
+    """GET /api/settings/bt stays a pure in-memory read (no folder walk)."""
+    manager = make_manager(tmp_path)
+
+    def boom(self):
+        raise AssertionError("status() must not walk the filesystem")
+
+    monkeypatch.setattr(BtManager, "_bt_data_size", boom)
+    with manager._state_lock:
+        manager._bt_data_bytes = 12345
+    assert manager.status()["bt_data_bytes"] == 12345
+    assert manager.api_status()["status"]["bt_data_bytes"] == 12345
+
+
+def test_refresh_bt_data_bytes_reads_disk(tmp_path):
+    """The session-thread helper caches the walked size for status()."""
+    manager = make_manager(tmp_path)
+    data_dir = Path(manager.bt_data_path) / "torrents" / ("1" * 40)
+    data_dir.mkdir(parents=True)
+    (data_dir / "model.bin").write_bytes(b"x" * 4096)
+    manager._refresh_bt_data_bytes()
+    assert manager.status()["bt_data_bytes"] == 4096
+
+
 def test_negative_cache_exact_key(tmp_path):
     manager = make_manager(tmp_path)
     listing = make_listing()
