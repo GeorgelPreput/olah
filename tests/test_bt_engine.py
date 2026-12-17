@@ -107,27 +107,22 @@ def test_start_invalid_use_bt_fails_before_resources(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
-def test_start_invalid_seed_ratio_ignored_with_warning_pr1(tmp_path, monkeypatch):
-    """PR1 scope: BT_SEED_RATIO is accepted-but-ignored, so an invalid value
-    warns but must not fail startup (strict validation lands in PR2)."""
+def test_start_invalid_seed_ratio_fails_before_resources(tmp_path, monkeypatch):
+    """PR2: BT_SEED_RATIO is enforced, so an invalid value must fail startup
+    with a clear error before any resource is created."""
     monkeypatch.setenv("USE_BT", "true")
     monkeypatch.setenv("BT_SEED_RATIO", "garbage")
-    import olah.bt.settings as bt_settings
-    import olah.bt.engine as eng
-
-    warnings_seen = []
-    monkeypatch.setattr(bt_settings, "logger", SimpleNamespace(warning=warnings_seen.append))
-    monkeypatch.setattr(eng, "libtorrent_available", lambda: True)
-    monkeypatch.setattr(eng.BtManager, "_session_main", lambda self: None)
     manager = make_manager(tmp_path)
 
     async def run():
-        await manager.start()
-        try:
-            assert manager.is_available() is True
-            assert any("BT_SEED_RATIO" in w for w in warnings_seen)
-        finally:
-            await manager.shutdown()
+        with pytest.raises(ValueError, match="BT_SEED_RATIO"):
+            await manager.start()
+        # Nothing created before validation: no bt-data dir, no worker file,
+        # no thread, no owner lock.
+        assert not (tmp_path / "bt-data").exists()
+        assert manager._thread is None
+        assert manager._owner_fh is None
+        assert manager._started is False
 
     asyncio.run(run())
 

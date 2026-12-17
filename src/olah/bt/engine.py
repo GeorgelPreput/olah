@@ -256,7 +256,7 @@ class BtManager:
         # validate_startup_env's PR1 warn-only policy).
         from olah.bt.settings import parse_use_bt_env, validate_startup_env
 
-        validate_startup_env(strict_seed_ratio=False)  # PR1: seed ratio ignored
+        validate_startup_env(strict_seed_ratio=True)  # PR2: seed ratio enforced
         self.validate_paths(self._config)
         if self._started:
             return
