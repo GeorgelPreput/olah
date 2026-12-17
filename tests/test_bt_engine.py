@@ -1284,11 +1284,44 @@ class _FakeHandle:
     def pause(self):
         _FakeHandle.calls.append(("pause",))
 
+    def resume(self):
+        _FakeHandle.calls.append(("resume",))
+
     def flush_cache(self):
         _FakeHandle.calls.append(("flush",))
 
     def save_resume_data(self):
         _FakeHandle.calls.append(("save_resume",))
+
+
+class _FakeAddSession:
+    """Session whose add_torrent succeeds or raises like libtorrent does."""
+
+    def __init__(self, fail=False):
+        self.fail = fail
+        self.added = []
+        self.removed = []
+
+    def add_torrent(self, atp):
+        if self.fail:
+            raise RuntimeError("torrent already exists in session")
+        self.added.append(atp)
+        return _FakeHandle("a" * 40)
+
+    def remove_torrent(self, handle):
+        self.removed.append(handle)
+
+
+class _FakeAddLt:
+    torrent_flags = SimpleNamespace(paused=1, auto_managed=2, seed_mode=4)
+
+    @staticmethod
+    def add_torrent_params():
+        return SimpleNamespace(ti=None, save_path=None, flags=0)
+
+    @staticmethod
+    def torrent_info(data):
+        return SimpleNamespace(files=lambda: SimpleNamespace(num_files=lambda: 2))
 
 
 class _FakeSession:
@@ -1408,6 +1441,98 @@ def test_torrent_error_fails_active_child(tmp_path):
     assert job.active is None
     assert job.handle is None
     assert session.removed == [job.handle] or len(session.removed) == 1
+
+
+# ---------------------------------------------------------------------------
+# P1-5: seed handle + fetch for the same infohash must not wedge the queue
+# ---------------------------------------------------------------------------
+
+def test_activate_next_child_defers_behind_seed_handle(tmp_path):
+    manager = make_manager(tmp_path)
+    infohash = "a" * 40
+    listing = make_listing(infohash)
+    ctx = make_ctx()
+    job = TorrentJob(infohash, listing, b"torrent-bytes")
+    manager._torrent_jobs[infohash] = job
+    manager._seed_handles[infohash] = _FakeHandle(infohash)
+    session = _FakeAddSession()
+
+    # GET for another file of a torrent that is currently seeding: the child
+    # must be queued without touching add_torrent (no duplicate handle).
+    manager._start_child(
+        session, _FakeAddLt(), infohash, listing, b"torrent-bytes", ctx, 0, None, generation=1
+    )
+    assert len(job.children) == 1  # deferred, still queued
+    assert job.active is None  # never marked active in a stuck state
+    assert job.state == TorrentJobState.ADDING
+    assert session.added == []  # no fetch handle added while seeding
+    assert manager._interest[ctx.dedup_key()] == 1
+
+
+def test_deferred_child_activates_after_seed_handle_removed(tmp_path):
+    manager = make_manager(tmp_path)
+    infohash = "a" * 40
+    listing = make_listing(infohash)
+    ctx = make_ctx()
+    job = TorrentJob(infohash, listing, b"torrent-bytes")
+    child = FetchChild(ctx, listing, b"torrent-bytes", generation=1)
+    child.file_index = 0
+    job.children.append(child)
+    manager._torrent_jobs[infohash] = job
+    manager._interest[ctx.dedup_key()] = 1
+    manager._seed_handles[infohash] = _FakeHandle(infohash)
+    session = _FakeAddSession()
+
+    # Still seeding: deferred, nothing scheduled.
+    manager._wake_deferred_children()
+    assert manager._cmd_queue.qsize() == 0
+
+    # Seed handle removed (manual stop / ratio / toggle): the session-loop
+    # sweep wakes the deferred child via an activate_next command.
+    manager._seed_handles.clear()
+    manager._wake_deferred_children()
+    assert manager._cmd_queue.get_nowait() == ("activate_next", infohash)
+    manager._handle_command(session, _FakeAddLt(), ("activate_next", infohash))
+    assert job.active is child
+    assert job.state == TorrentJobState.FETCHING
+    assert job.handle is not None
+    assert len(session.added) == 1
+    assert manager._interest[ctx.dedup_key()] == 1  # still owned by the child
+
+
+def test_add_torrent_exception_does_not_wedge_queue(tmp_path):
+    manager = make_manager(tmp_path)
+    infohash = "a" * 40
+    listing = make_listing(infohash)
+    ctx1 = make_ctx("a.bin")
+    ctx2 = make_ctx("b.bin")
+    job = TorrentJob(infohash, listing, b"torrent-bytes")
+    child1 = FetchChild(ctx1, listing, b"torrent-bytes", generation=1)
+    child1.file_index = 0
+    child2 = FetchChild(ctx2, listing, b"torrent-bytes", generation=1)
+    child2.file_index = 1
+    job.children.extend([child1, child2])
+    manager._torrent_jobs[infohash] = job
+    manager._interest[ctx1.dedup_key()] = 1
+    manager._interest[ctx2.dedup_key()] = 1
+    session = _FakeAddSession(fail=True)
+
+    # First activation raises duplicate-torrent: must not stay active/handleless.
+    manager._activate_next_child(session, _FakeAddLt(), job)
+    assert job.active is None
+    assert job.handle is None
+    assert ctx1.dedup_key() not in manager._interest  # failed child released
+    assert manager._cmd_queue.get_nowait() == ("activate_next", infohash)  # sibling scheduled
+
+    # Sibling runs on the next activate command even while adds keep failing.
+    manager._handle_command(session, _FakeAddLt(), ("activate_next", infohash))
+    assert job.active is None
+    assert job.handle is None
+    assert not job.children
+    assert manager._interest == {}
+    assert job.state == TorrentJobState.FAILED
+    with pytest.raises(queue.Empty):
+        manager._cmd_queue.get_nowait()
 
 
 # ---------------------------------------------------------------------------

@@ -932,6 +932,7 @@ class BtManager:
                 for a in session.pop_alerts():
                     self._handle_alert(session, lt, a)
             self._fetch_timeout_tick(session, lt)
+            self._wake_deferred_children()
             now = time.monotonic()
             if now - last_size_check > 5.0:
                 last_size_check = now
@@ -1117,6 +1118,22 @@ class BtManager:
                 pass
         return True
 
+    def _wake_deferred_children(self) -> None:
+        """Wake fetch children deferred behind a seed handle that is gone.
+
+        Runs each session-loop pass (~1s). Children still behind a live seed
+        handle stay deferred; once the handle is removed the sweep re-checks
+        every pass, so a missed/racing removal alert cannot leave a job
+        queued forever (P1-5).
+        """
+        for job in list(self._torrent_jobs.values()):
+            if (
+                job.active is None
+                and job.children
+                and job.infohash_v1 not in self._seed_handles
+            ):
+                self._cmd_queue.put(("activate_next", job.infohash_v1))
+
     def _seed_tick(self, session, lt) -> None:
         """~5s monitor: ratio targets, toggle-off, manual/ratio stops."""
         if not self._seed_handles:
@@ -1260,27 +1277,42 @@ class BtManager:
             if not job.children:
                 self._torrent_jobs.pop(job.infohash_v1, None)
                 return
+            # One libtorrent handle per infohash: a live seed handle owns the
+            # slot, so keep the child queued (interest held) instead of tripping
+            # a duplicate-torrent error that would wedge the job (P1-5). The
+            # session-loop sweep wakes deferred children once the handle is gone.
+            if job.infohash_v1 in self._seed_handles:
+                return
             child = job.children.popleft()
             job.active = child
         save_path = self.torrents_dir(job.infohash_v1)
         os.makedirs(save_path, exist_ok=True)
-        atp = lt.add_torrent_params()
-        atp.ti = lt.torrent_info(bytes(job.torrent_bytes))
-        atp.save_path = save_path
-        # Fetch handle: never seed_mode; paused + non-auto-managed so we can
-        # set priorities before any piece is written.
-        atp.flags |= lt.torrent_flags.paused
-        atp.flags &= ~lt.torrent_flags.auto_managed
-        if job.resume_bytes is not None:
-            try:
-                atp = lt.read_resume_data(bytes(job.resume_bytes))
-                atp.ti = lt.torrent_info(bytes(job.torrent_bytes))
-                atp.save_path = save_path
-                atp.flags |= lt.torrent_flags.paused
-                atp.flags &= ~lt.torrent_flags.auto_managed
-            except Exception:
-                logger.warning("BT resume data unusable; fresh add")
-        handle = session.add_torrent(atp)
+        try:
+            atp = lt.add_torrent_params()
+            atp.ti = lt.torrent_info(bytes(job.torrent_bytes))
+            atp.save_path = save_path
+            # Fetch handle: never seed_mode; paused + non-auto-managed so we can
+            # set priorities before any piece is written.
+            atp.flags |= lt.torrent_flags.paused
+            atp.flags &= ~lt.torrent_flags.auto_managed
+            if job.resume_bytes is not None:
+                try:
+                    atp = lt.read_resume_data(bytes(job.resume_bytes))
+                    atp.ti = lt.torrent_info(bytes(job.torrent_bytes))
+                    atp.save_path = save_path
+                    atp.flags |= lt.torrent_flags.paused
+                    atp.flags &= ~lt.torrent_flags.auto_managed
+                except Exception:
+                    logger.warning("BT resume data unusable; fresh add")
+            handle = session.add_torrent(atp)
+        except Exception as e:
+            # A failed add must never leave the child marked active with no
+            # handle (wedged job, siblings blocked forever): fail it like a
+            # torrent error, which releases interest and schedules the next
+            # child. Retrievable by a later GET (no negative cache here).
+            logger.warning(f"BT fetch add failed for {job.infohash_v1}: {e}")
+            self._fail_child(session, job, child, str(e))
+            return
         # Force ALL priorities zero, enable only the active file, then resume.
         num_files = atp.ti.files().num_files() if atp.ti is not None else 0
         try:
