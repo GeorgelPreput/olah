@@ -279,3 +279,32 @@ async def test_negative_cache_key_shape(tmp_path):
 
 def test_torrent_size_cap_constant():
     assert MAX_TORRENT_BYTES == 32 * 1024 * 1024
+
+
+def test_build_providers_configured_sources(tmp_path):
+    from olah.bt.catalogs import build_providers
+
+    class Cfg:
+        bt_sources = "pirateface,openface"
+        bt_catalog_ttl = 600
+        bt_negative_ttl = 3600
+
+    providers = build_providers(Cfg(), str(tmp_path / "bt-data"))
+    assert set(providers) == {"pirateface", "openface"}
+    assert isinstance(providers["pirateface"], PirateFaceProvider)
+    assert isinstance(providers["openface"], OpenFaceProvider)
+    assert providers["pirateface"]._ttl == 600
+    assert providers["openface"]._negative_ttl == 3600
+    assert (tmp_path / "bt-data" / "catalog").is_dir()
+
+
+def test_build_providers_skips_unknown_source(tmp_path):
+    from olah.bt.catalogs import build_providers
+
+    class Cfg:
+        bt_sources = "pirateface,bogus"
+        bt_catalog_ttl = 1
+        bt_negative_ttl = 1
+
+    providers = build_providers(Cfg(), str(tmp_path))
+    assert set(providers) == {"pirateface"}

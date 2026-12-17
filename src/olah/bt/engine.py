@@ -149,6 +149,11 @@ class BtManager:
     def bt_data_path(self) -> str:
         return self._bt_data_path
 
+    @property
+    def providers(self) -> Dict[str, Any]:
+        """Configured catalog providers (empty until start())."""
+        return self._providers
+
     def torrents_dir(self, infohash: str) -> str:
         return os.path.join(self._bt_data_path, "torrents", infohash)
 
@@ -197,6 +202,12 @@ class BtManager:
         os.makedirs(self._bt_data_path, exist_ok=True)
         for sub in ("torrents", "verified", "catalog", "resume", "workers"):
             os.makedirs(os.path.join(self._bt_data_path, sub), exist_ok=True)
+
+        # Catalog providers: built ONCE for the manager's lifetime (the
+        # per-call factory previously raised ImportError and was swallowed).
+        from olah.bt.catalogs import build_providers
+
+        self._providers = build_providers(self._config, self._bt_data_path)
 
         # Worker registry: only one fresh worker may run BT.
         self._worker_path = os.path.join(self._bt_data_path, "workers", f"{self._worker_id}.json")
@@ -439,9 +450,7 @@ class BtManager:
 
     async def _enqueue_fetch(self, ctx: BtFileContext, generation: int) -> None:
         assert self._loop is not None and self._http is not None
-        from olah.bt.catalogs import build_providers
-
-        providers = build_providers(self._config, self._bt_data_path)
+        providers = self._providers
         listing: Optional[TorrentListing] = None
         torrent_bytes: Optional[bytes] = None
         source_names = [s.strip() for s in self._config.bt_sources.split(",") if s.strip()]

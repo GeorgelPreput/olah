@@ -438,6 +438,33 @@ class OpenFaceProvider(CatalogProvider):
         return None
 
 
+def build_providers(config, bt_data_path: str) -> Dict[str, CatalogProvider]:
+    """One provider instance per configured source (config.bt_sources).
+
+    Built once at engine start (BtManager.start); each provider owns the
+    shared on-disk catalog cache dir under bt_data_path/catalog.
+    """
+    catalog_dir = os.path.join(bt_data_path, "catalog")
+    providers: Dict[str, CatalogProvider] = {}
+    for name in (s.strip() for s in config.bt_sources.split(",")):
+        cls = _PROVIDER_CLASSES.get(name)
+        if cls is None:
+            logger.warning(f"BT catalog: unknown bt-sources entry {name!r}; skipping")
+            continue
+        providers[name] = cls(
+            cache_ttl=int(config.bt_catalog_ttl),
+            negative_ttl=int(config.bt_negative_ttl),
+            catalog_dir=catalog_dir,
+        )
+    return providers
+
+
+_PROVIDER_CLASSES = {
+    PirateFaceProvider.name: PirateFaceProvider,
+    OpenFaceProvider.name: OpenFaceProvider,
+}
+
+
 def org_repo_part(repo_id: str) -> str:
     # /api/v1/repos/{type}/{org}/{repo}: canonical single-segment ids use "_".
     if "/" in repo_id:

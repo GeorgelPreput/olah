@@ -103,6 +103,54 @@ def test_start_disabled_env_reports_multi_worker(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# Provider wiring (P0-1 regression: per-call factory raised ImportError)
+# ---------------------------------------------------------------------------
+
+def test_start_builds_providers_once(tmp_path, monkeypatch):
+    import olah.bt.engine as eng
+    from olah.bt.catalogs import OpenFaceProvider, PirateFaceProvider
+
+    monkeypatch.setattr(eng, "libtorrent_available", lambda: True)
+    # No real libtorrent session in tests: the thread body is irrelevant here.
+    monkeypatch.setattr(eng.BtManager, "_session_main", lambda self: None)
+    manager = make_manager(tmp_path)
+
+    async def run():
+        await manager.start()
+        try:
+            assert manager.is_available() is True
+            assert set(manager.providers) == {"pirateface", "openface"}
+            assert isinstance(manager.providers["pirateface"], PirateFaceProvider)
+            assert isinstance(manager.providers["openface"], OpenFaceProvider)
+        finally:
+            await manager.shutdown()
+
+    asyncio.run(run())
+
+
+def test_enqueue_fetch_uses_manager_providers(tmp_path):
+    manager = make_manager(tmp_path)
+    ctx = make_ctx()
+    calls = []
+
+    class FakeProvider:
+        async def resolve(self, client, c):
+            calls.append(c)
+            return None
+
+    manager._providers = {"pirateface": FakeProvider()}
+
+    async def run():
+        manager._loop = asyncio.get_running_loop()
+        manager._http = object()  # only asserted non-None; fake provider ignores it
+        # Previously raised ImportError (build_providers did not exist).
+        await manager._enqueue_fetch(ctx, generation=1)
+
+    asyncio.run(run())
+    assert calls == [ctx]
+
+
+# ---------------------------------------------------------------------------
 # Worker registry + owner lock
 # ---------------------------------------------------------------------------
 
