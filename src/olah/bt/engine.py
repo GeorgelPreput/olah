@@ -201,6 +201,11 @@ class BtManager:
         lock held, multi-worker): those set available=False with a reason.
         Config errors (nesting) DO raise -- the operator must fix the config.
         """
+        # Env validation first: a typo in USE_BT/BT_SEED_RATIO must fail
+        # startup before any directory, worker file, lock or thread exists.
+        from olah.bt.settings import validate_startup_env
+
+        validate_startup_env(strict_seed_ratio=False)  # PR1: seed ratio ignored
         self.validate_paths(self._config)
         if self._started:
             return

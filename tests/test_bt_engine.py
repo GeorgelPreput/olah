@@ -85,6 +85,72 @@ def test_start_without_libtorrent_reports_missing(tmp_path):
     asyncio.run(run())
 
 
+def test_start_invalid_use_bt_fails_before_resources(tmp_path, monkeypatch):
+    monkeypatch.setenv("USE_BT", "garbage")
+    monkeypatch.delenv("BT_SEED_RATIO", raising=False)
+    manager = make_manager(tmp_path)
+
+    async def run():
+        with pytest.raises(ValueError, match="USE_BT"):
+            await manager.start()
+        # Nothing created before validation: no bt-data dir, no worker file,
+        # no thread, no owner lock.
+        assert not (tmp_path / "bt-data").exists()
+        assert manager._thread is None
+        assert manager._owner_fh is None
+        assert manager._started is False
+
+    asyncio.run(run())
+
+
+def test_start_invalid_seed_ratio_ignored_with_warning_pr1(tmp_path, monkeypatch):
+    """PR1 scope: BT_SEED_RATIO is accepted-but-ignored, so an invalid value
+    warns but must not fail startup (strict validation lands in PR2)."""
+    monkeypatch.setenv("USE_BT", "true")
+    monkeypatch.setenv("BT_SEED_RATIO", "garbage")
+    import olah.bt.settings as bt_settings
+    import olah.bt.engine as eng
+
+    warnings_seen = []
+    monkeypatch.setattr(bt_settings, "logger", SimpleNamespace(warning=warnings_seen.append))
+    monkeypatch.setattr(eng, "libtorrent_available", lambda: True)
+    monkeypatch.setattr(eng.BtManager, "_session_main", lambda self: None)
+    manager = make_manager(tmp_path)
+
+    async def run():
+        await manager.start()
+        try:
+            assert manager.is_available() is True
+            assert any("BT_SEED_RATIO" in w for w in warnings_seen)
+        finally:
+            await manager.shutdown()
+
+    asyncio.run(run())
+
+
+def test_start_valid_env_passes_and_api_reflects_it(tmp_path, monkeypatch):
+    monkeypatch.setenv("USE_BT", "true")
+    monkeypatch.setenv("BT_SEED_RATIO", "5")
+    import olah.bt.engine as eng
+
+    monkeypatch.setattr(eng, "libtorrent_available", lambda: True)
+    monkeypatch.setattr(eng.BtManager, "_session_main", lambda self: None)
+    manager = make_manager(tmp_path)
+
+    async def run():
+        await manager.start()
+        try:
+            assert manager.is_available() is True
+            # GET /api/settings/bt must reflect the validated env, never 500.
+            status = manager.api_status()
+            assert status["effective"] == {"use_bt": True, "seed_ratio": 5}
+            assert status["env_overrides"] == {"USE_BT": True, "BT_SEED_RATIO": True}
+        finally:
+            await manager.shutdown()
+
+    asyncio.run(run())
+
+
 def test_start_disabled_env_reports_multi_worker(tmp_path, monkeypatch):
     monkeypatch.setenv("OLAH_BT_DISABLED", "1")
     import olah.bt.engine as eng
