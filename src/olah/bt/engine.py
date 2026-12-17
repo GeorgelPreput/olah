@@ -915,6 +915,19 @@ class BtManager:
             if job is not None:
                 self._finish_child(job, child, ok=True)
             return True
+        if kind == "child_failed":
+            # Transient failure (e.g. manifest write): the file data is
+            # SHA-verified, so keep it on disk. No delete, no negative cache;
+            # the fetch can be retried later.
+            _, infohash, child, message = cmd
+            with self._state_lock:
+                job = self._torrent_jobs.get(infohash)
+            if job is not None:
+                logger.warning(f"BT child failed (transient) {child.ctx.file_path}: {message}")
+                self._finish_child(job, child, ok=False)
+                if not job.children and job.active is None:
+                    self._retire_job(session, lt, job)
+            return True
         return True
 
     def _resolve_future(self, future: Optional[asyncio.Future], result: Any) -> None:
@@ -1207,7 +1220,7 @@ class BtManager:
         rel_disk = child.torrent_rel_path or child.ctx.file_path
         file_path = self._verified_file_on_disk(job.infohash_v1, rel_disk)
         block_size = int(getattr(self._config, "cache_block_size", 0) or 64 * 1024 * 1024)
-        return bt_verify.build_manifest(
+        manifest = bt_verify.build_manifest(
             repo_type=child.ctx.repo_type,
             repo_id=child.ctx.repo_id,
             commit=child.ctx.commit,
@@ -1220,6 +1233,17 @@ class BtManager:
             file_size=child.ctx.file_size,
             block_size=block_size,
         )
+        # Write the manifest here on the I/O executor so the event loop never
+        # blocks on it; _child_verified_ok only indexes what is already on disk.
+        try:
+            bt_verify.write_manifest_atomic(
+                self.verified_manifest_path(job.infohash_v1, child.ctx), manifest
+            )
+        except OSError as e:
+            # Distinguishable so a failed write is not treated as a SHA mismatch
+            # (the data is verified; it must not be deleted or negative-cached).
+            raise bt_verify.ManifestWriteError(str(e)) from e
+        return manifest
 
     def _finalize_child(self, job: TorrentJob) -> None:
         """Handle gone: verify the child's file on the I/O executor."""
@@ -1239,6 +1263,11 @@ class BtManager:
             return
         try:
             manifest = future.result()
+        except bt_verify.ManifestWriteError as e:
+            # Transient: data is SHA-verified, only the manifest write failed.
+            # Keep the data; no delete, no negative cache (engine thread).
+            self._cmd_queue.put(("child_failed", job.infohash_v1, child, str(e)))
+            return
         except Exception as e:
             self._loop.call_soon_threadsafe(self._fail_child_checked, job, child, str(e))
             return
@@ -1252,16 +1281,9 @@ class BtManager:
     def _child_verified_ok(self, job: TorrentJob, child: FetchChild, manifest: Dict[str, Any]) -> None:
         if self._thread is None:
             return
-        # Write manifest atomically and index it; verified serving resumes now
-        # that the fetch handle is gone.
+        # Manifest was already written on the I/O executor by _hash_child_file;
+        # only index it and resume verified serving now that the handle is gone.
         path = self.verified_manifest_path(job.infohash_v1, child.ctx)
-        try:
-            with self._io_executor.submit(bt_verify.write_manifest_atomic, path, manifest).result(timeout=60):
-                pass
-        except Exception:
-            logger.exception("BT manifest write failed")
-            self._cmd_queue.put(("sha_mismatch", job.infohash_v1, child, "manifest write failed"))
-            return
         child.manifest = manifest
         with self._state_lock:
             self._verified[child.ctx.dedup_key()] = {

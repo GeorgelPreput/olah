@@ -165,6 +165,10 @@ def safe_file_key(rel_path: str) -> str:
     return f"{tail}.{digest}.json"
 
 
+class ManifestWriteError(OSError):
+    """Manifest could not be written; the file itself is already SHA-verified."""
+
+
 def write_manifest_atomic(path: str, manifest: Dict[str, Any]) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp_path = f"{path}.tmp.{os.getpid()}"

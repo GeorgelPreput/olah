@@ -663,6 +663,122 @@ def test_hash_child_file_uses_torrent_root_disk_path(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# P0-1: verified downloads must survive verification (manifest write off-loop)
+# ---------------------------------------------------------------------------
+
+def _make_verified_child(tmp_path, infohash="1" * 40, payload=b"real-payload"):
+    """Manager + job + child whose on-disk file matches the expected SHA-256."""
+    manager = make_manager(tmp_path)
+    sha = hashlib.sha256(payload).hexdigest()
+    data_file = Path(manager.torrents_dir(infohash)) / ROOT_NAME / "model.safetensors"
+    data_file.parent.mkdir(parents=True)
+    data_file.write_bytes(payload)
+
+    job = TorrentJob(infohash, make_listing(infohash), b"t")
+    ctx = BtFileContext(
+        repo_type="models", org="org", repo="repo", commit=COMMIT,
+        file_path="model.safetensors", file_size=len(payload), expected_sha256=sha,
+    )
+    child = FetchChild(ctx, job.listing, b"t", generation=0)
+    child.file_index = 1
+    child.torrent_rel_path = ROOT_NAME + "/model.safetensors"
+    job.active = child
+    return manager, job, child, ctx, data_file
+
+
+def _run_with_loop(manager):
+    """Wire a real running event loop like a started manager does."""
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    manager._loop = loop
+    manager._thread = thread
+    return loop, thread
+
+
+def _stop_loop(loop, thread):
+    loop.call_soon_threadsafe(loop.stop)
+    thread.join(timeout=2)
+    loop.close()
+
+
+def test_verified_child_survives_verification(tmp_path):
+    manager, job, child, ctx, data_file = _make_verified_child(tmp_path)
+    loop, thread = _run_with_loop(manager)
+    try:
+        manager._finalize_child(job)
+        kind = manager._cmd_queue.get(timeout=5)[0]
+        assert kind == "child_done"
+    finally:
+        _stop_loop(loop, thread)
+
+    # Data file and manifest survive; _verified is indexed.
+    assert data_file.exists()
+    manifest_path = Path(manager.verified_manifest_path(job.infohash_v1, ctx))
+    assert manifest_path.exists()
+    entry = manager._verified[ctx.dedup_key()]
+    assert entry["manifest"]["whole_sha256"] == hashlib.sha256(b"real-payload").hexdigest()
+    assert entry["infohash_v1"] == job.infohash_v1
+    # No deletion / negative-cache command was ever queued.
+    kinds = []
+    while True:
+        try:
+            kinds.append(manager._cmd_queue.get_nowait()[0])
+        except queue.Empty:
+            break
+    assert "sha_mismatch" not in kinds
+
+
+def test_verification_does_not_block_event_loop(tmp_path, monkeypatch):
+    manager, job, child, ctx, data_file = _make_verified_child(tmp_path)
+    release = threading.Event()
+    write_started = threading.Event()
+    real_write = bt_verify.write_manifest_atomic
+
+    def slow_write(path, manifest):
+        write_started.set()
+        release.wait(timeout=10)
+        return real_write(path, manifest)
+
+    monkeypatch.setattr(bt_verify, "write_manifest_atomic", slow_write)
+    loop, thread = _run_with_loop(manager)
+    try:
+        manager._finalize_child(job)
+        assert write_started.wait(timeout=5)  # manifest write in flight
+        fired = threading.Event()
+        loop.call_soon_threadsafe(fired.set)
+        assert fired.wait(timeout=1.0), "event loop blocked while manifest write pending"
+        release.set()
+        kind = manager._cmd_queue.get(timeout=5)[0]
+        assert kind == "child_done"
+    finally:
+        _stop_loop(loop, thread)
+    assert ctx.dedup_key() in manager._verified
+
+
+def test_manifest_write_failure_keeps_verified_data(tmp_path, monkeypatch):
+    """A failed manifest write is transient: keep the SHA-verified data, no
+    delete, no negative cache."""
+    manager, job, child, ctx, data_file = _make_verified_child(tmp_path)
+
+    def broken_write(path, manifest):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(bt_verify, "write_manifest_atomic", broken_write)
+    loop, thread = _run_with_loop(manager)
+    try:
+        manager._finalize_child(job)
+        kind = manager._cmd_queue.get(timeout=5)[0]
+        assert kind == "child_failed"
+    finally:
+        _stop_loop(loop, thread)
+
+    assert data_file.exists()
+    assert not Path(manager.verified_manifest_path(job.infohash_v1, ctx)).exists()
+    assert ctx.dedup_key() not in manager._verified
+
+
+# ---------------------------------------------------------------------------
 # P0-3: repeated GETs must not re-resolve / re-hash; negative cache consulted
 # ---------------------------------------------------------------------------
 
