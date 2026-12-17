@@ -1199,3 +1199,223 @@ async def test_maybe_seed_heavy_work_uses_manager_io_executor(tmp_path):
     assert seeder._torrent_paths in executor.submitted
     assert _stat_sync in executor.submitted
     assert seeder._materialize_from_cache_sync in executor.submitted
+
+
+# ---------------------------------------------------------------------------
+# P1-C: swarm-origin seeding from verified manifests under the BT dir
+# ---------------------------------------------------------------------------
+
+SWARM_IH = "1" * 40
+
+
+class SwarmProvider:
+    """Provider fake: resolve returns canned listings; every call is recorded."""
+
+    def __init__(self, listings=()):
+        self._listings = list(listings)
+        self.resolves = []
+        self.fetched = []
+
+    async def resolve_repo(self, client, repo_type, repo_id, commit):
+        self.resolves.append((repo_type, repo_id, commit))
+        return list(self._listings)
+
+    async def fetch_torrent_bytes(self, client, listing):
+        self.fetched.append(listing.infohash_v1)
+        return b"t"
+
+
+def _write_swarm_artifacts(manager, infohash, files, repo_id="org/repo", repo_type="models", commit=COMMIT):
+    """A verified manifest + on-disk copy for each (disk_rel, payload, sha).
+
+    Mirrors what the engine writes after a BT fetch is SHA-verified: one
+    manifest per non-pad file under bt_data_path/verified/<infohash_v1>/.
+    """
+    from olah.bt import verify as bt_verify
+
+    for disk_rel, payload, sha in files:
+        disk = Path(manager.torrents_dir(infohash)) / disk_rel
+        disk.parent.mkdir(parents=True, exist_ok=True)
+        disk.write_bytes(payload)
+        st = os.stat(disk)
+        manifest_path = os.path.join(
+            bt_verify.manifest_dir(manager.bt_data_path, infohash),
+            bt_verify.safe_file_key(disk_rel),
+        )
+        bt_verify.write_manifest_atomic(manifest_path, {
+            "version": bt_verify.MANIFEST_VERSION,
+            "repo_type": repo_type,
+            "repo_id": repo_id,
+            "commit": commit,
+            "file_path": disk_rel,
+            "expected_sha256": sha,
+            "infohash_v1": infohash,
+            "validated_relative_path": disk_rel,
+            "file_size": len(payload),
+            "file_mtime_ns": st.st_mtime_ns,
+            "file_inode": st.st_ino,
+        })
+
+
+def test_swarm_candidates_from_verified_manifests(tmp_path):
+    payload = b"hello world payload"
+    manager = FakeManager(tmp_path)
+    _write_swarm_artifacts(manager, SWARM_IH, [("model.bin", payload, SHA)])
+    grouped, prefer = _seeder(manager)._collect_swarm_candidates_sync()
+    assert ("models", "org/repo", COMMIT) in grouped
+    ctx = grouped[("models", "org/repo", COMMIT)][0]
+    assert (ctx.file_path, ctx.file_size, ctx.expected_sha256) == ("model.bin", len(payload), SHA)
+    assert prefer[("models", "org/repo", COMMIT)] == {SWARM_IH}
+
+
+@pytest.mark.asyncio
+async def test_scan_seeds_swarm_origin_after_manifest_appears(tmp_path):
+    """No HF cache at all: the verified manifest appearing between scan
+    passes causes the next pass to discover, verify and seed the torrent."""
+    payload = b"hello world payload"
+    manager = FakeManager(tmp_path)
+    manager.prepared = (SWARM_IH, -1, None)
+    provider = SwarmProvider([make_listing()])
+    manager.providers = {"pirateface": provider}
+    seeder = _seeder(manager)
+    seeder._torrent_paths = lambda engine, tb: (
+        [("model.bin", len(payload), 0)], manager.torrents_dir(SWARM_IH), "model.bin",
+    )
+    await seeder.scan()  # no verified manifests yet: nothing to seed
+    assert manager.seeded == []
+    _write_swarm_artifacts(manager, SWARM_IH, [("model.bin", payload, SHA)])
+    await seeder.scan()  # next periodic pass discovers and seeds it
+    assert manager.seeded == [SWARM_IH]
+    assert seeder._state[SWARM_IH]["origin"] == "swarm"
+    # Third pass: no duplicate handle, no second torrent fetch.
+    await seeder.scan()
+    assert manager.seeded == [SWARM_IH]
+    assert provider.fetched == [SWARM_IH]
+
+
+@pytest.mark.asyncio
+async def test_swarm_incomplete_sibling_skipped_and_preserved(tmp_path):
+    """One verified file + one corrupt same-size sibling without a manifest:
+    the torrent is skipped and the sibling data is preserved untouched."""
+    payload = b"hello world payload"
+    other_sha = hashlib.sha256(b"other payload").hexdigest()
+    manager = FakeManager(tmp_path)
+    manager.prepared = (SWARM_IH, -1, None)
+    provider = SwarmProvider([make_listing(files=[
+        TorrentFile(path="model.bin", size=len(payload), sha256=SHA),
+        TorrentFile(path="other.bin", size=13, sha256=other_sha),
+    ])])
+    manager.providers = {"pirateface": provider}
+    seeder = _seeder(manager)
+    seeder._torrent_paths = lambda engine, tb: (
+        [("model.bin", len(payload), 0), ("other.bin", 13, 0)],
+        manager.torrents_dir(SWARM_IH),
+        "model.bin",
+    )
+    _write_swarm_artifacts(manager, SWARM_IH, [("model.bin", payload, SHA)])
+    sibling = Path(manager.torrents_dir(SWARM_IH)) / "other.bin"
+    sibling.write_bytes(b"x" * 13)  # same size, wrong bytes, no manifest
+    await seeder.scan()
+    assert manager.seeded == []
+    assert sibling.read_bytes() == b"x" * 13
+
+
+@pytest.mark.asyncio
+async def test_swarm_manifest_wrong_repo_commit_ignored(tmp_path):
+    """A manifest claiming another repo/commit groups under that identity
+    only: the real repo's torrent is never seeded from it, and resolution
+    for the claimed (unknown) identity simply finds nothing."""
+    payload = b"hello world payload"
+    manager = FakeManager(tmp_path)
+    manager.prepared = (SWARM_IH, -1, None)
+    provider = SwarmProvider()  # resolves to [] for whatever it is asked
+    manager.providers = {"pirateface": provider}
+    seeder = _seeder(manager)
+    seeder._torrent_paths = lambda engine, tb: (
+        [("model.bin", len(payload), 0)], manager.torrents_dir(SWARM_IH), "model.bin",
+    )
+    _write_swarm_artifacts(
+        manager, SWARM_IH, [("model.bin", payload, SHA)],
+        repo_id="other/repo", commit="b" * 40,
+    )
+    await seeder.scan()
+    assert provider.resolves == [("models", "other/repo", "b" * 40)]
+    assert provider.fetched == []
+    assert manager.seeded == []
+    # Skipped without deleting the verified data.
+    assert (Path(manager.torrents_dir(SWARM_IH)) / "model.bin").read_bytes() == payload
+
+
+@pytest.mark.parametrize("mode", ["bt-off", "ratio-zero", "offline"])
+@pytest.mark.asyncio
+async def test_swarm_no_seed_when_disabled(tmp_path, mode):
+    payload = b"hello world payload"
+    manager = FakeManager(
+        tmp_path,
+        use_bt=(mode != "bt-off"),
+        seed_ratio=(0 if mode == "ratio-zero" else 1),
+    )
+    if mode == "offline":
+        manager._config.offline = True
+    manager.prepared = (SWARM_IH, -1, None)
+    provider = SwarmProvider([make_listing()])
+    manager.providers = {"pirateface": provider}
+    seeder = _seeder(manager)
+    seeder._torrent_paths = lambda engine, tb: (
+        [("model.bin", len(payload), 0)], manager.torrents_dir(SWARM_IH), "model.bin",
+    )
+    _write_swarm_artifacts(manager, SWARM_IH, [("model.bin", payload, SHA)])
+    await seeder.scan()
+    assert provider.resolves == []
+    assert provider.fetched == []
+    assert manager.seeded == []
+
+
+@pytest.mark.asyncio
+async def test_swarm_multi_file_with_zero_byte(tmp_path):
+    """Multi-file swarm torrent incl. a zero-byte file: every non-pad file
+    manifest-verified on disk -> one seed handle, swarm origin."""
+    payload = b"hello world payload"
+    empty_sha = hashlib.sha256(b"").hexdigest()
+    root = "org--repo@abc123def4"
+    manager = FakeManager(tmp_path)
+    manager.prepared = (SWARM_IH, -1, None)
+    provider = SwarmProvider([make_listing(files=[
+        TorrentFile(path="model.bin", size=len(payload), sha256=SHA),
+        TorrentFile(path="empty.bin", size=0, sha256=empty_sha),
+    ])])
+    manager.providers = {"pirateface": provider}
+    seeder = _seeder(manager)
+    seeder._torrent_paths = lambda engine, tb: (
+        [(root + "/model.bin", len(payload), 0), (root + "/empty.bin", 0, 0)],
+        manager.torrents_dir(SWARM_IH),
+        root,
+    )
+    _write_swarm_artifacts(manager, SWARM_IH, [
+        (root + "/model.bin", payload, SHA),
+        (root + "/empty.bin", b"", empty_sha),
+    ])
+    await seeder.scan()
+    assert manager.seeded == [SWARM_IH]
+    assert seeder._state[SWARM_IH]["origin"] == "swarm"
+
+
+@pytest.mark.asyncio
+async def test_swarm_prefers_listing_matching_verified_infohash(tmp_path):
+    """Multiple listings for one group: the torrent whose infohash matches
+    the verified data is fetched (and seeded) first; others are not tried."""
+    payload = b"hello world payload"
+    manager = FakeManager(tmp_path)
+    wrong = make_listing(infohash="9" * 40)
+    provider = SwarmProvider([wrong, make_listing()])  # right = SWARM_IH
+    manager.providers = {"pirateface": provider}
+    # Prepared infohash comes from the listing actually being tried.
+    manager._prepare_torrent = lambda listing_, tb, ctx: (listing_.infohash_v1, -1, None)
+    seeder = _seeder(manager)
+    seeder._torrent_paths = lambda engine, tb: (
+        [("model.bin", len(payload), 0)], manager.torrents_dir(SWARM_IH), "model.bin",
+    )
+    _write_swarm_artifacts(manager, SWARM_IH, [("model.bin", payload, SHA)])
+    await seeder.scan()
+    assert provider.fetched == [SWARM_IH]
+    assert manager.seeded == [SWARM_IH]

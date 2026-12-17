@@ -157,9 +157,20 @@ class Seeder:
         await self._rehydrate_state()
 
         grouped = await self._collect_candidates()
-        if not grouped:
-            return
-        await self._seed_candidates(grouped, seed_ratio)
+        if grouped:
+            await self._seed_candidates(grouped, seed_ratio)
+
+        # P1-C: swarm-origin candidates — verified manifests under the BT dir
+        # (bt_data_path/verified/<infohash_v1>/). Seeded from the BT data dir
+        # via the same complete-torrent-only rule; nothing is materialized.
+        swarm_grouped, swarm_infohashes = await self._collect_swarm_candidates()
+        if swarm_grouped:
+            await self._seed_candidates(
+                swarm_grouped,
+                seed_ratio,
+                origin="swarm",
+                prefer_infohashes=swarm_infohashes,
+            )
 
     async def _run_io(self, fn, *args):
         """Run blocking seeder filesystem work off the event loop.
@@ -230,6 +241,82 @@ class Seeder:
                     )
                 )
         return grouped
+
+    async def _collect_swarm_candidates(
+        self,
+    ) -> Tuple[Dict[Tuple[str, str, str], List[BtFileContext]], Dict[Tuple[str, str, str], set]]:
+        return await self._run_io(self._collect_swarm_candidates_sync)
+
+    def _collect_swarm_candidates_sync(
+        self,
+    ) -> Tuple[Dict[Tuple[str, str, str], List[BtFileContext]], Dict[Tuple[str, str, str], set]]:
+        """P1-C: swarm-origin groups from verified manifests under the BT dir.
+
+        Walks bt_data_path/verified/<infohash_v1>/*.json and groups the
+        manifests by their recorded (repo_type, repo_id, commit). Returns the
+        grouped contexts plus, per group, the infohash_v1 values the data was
+        verified under (used to prefer matching catalog listings). The contexts
+        are never materialized from the cache: seeding these candidates goes
+        through the P1-B pre-existing-verified path against the BT data dir.
+        """
+        grouped: Dict[Tuple[str, str, str], List[BtFileContext]] = {}
+        infohashes: Dict[Tuple[str, str, str], set] = {}
+        verified_root = os.path.join(self._manager.bt_data_path, "verified")
+        try:
+            ih_names = os.listdir(verified_root)
+        except OSError:
+            return grouped, infohashes
+        for ih in ih_names:
+            if not RESOLVE_SENTINEL.match(ih):
+                continue
+            ih_dir = os.path.join(verified_root, ih)
+            if not os.path.isdir(ih_dir):
+                continue
+            try:
+                names = os.listdir(ih_dir)
+            except OSError:
+                continue
+            for name in names:
+                if not name.endswith(".json"):
+                    continue
+                manifest = bt_verify.load_manifest(os.path.join(ih_dir, name))
+                if manifest is None:
+                    continue
+                repo_type = manifest.get("repo_type")
+                repo_id = manifest.get("repo_id")
+                commit = manifest.get("commit")
+                file_path = manifest.get("file_path")
+                size = manifest.get("file_size")
+                if (
+                    repo_type not in ("models", "datasets", "spaces")
+                    or not isinstance(repo_id, str)
+                    or not repo_id
+                    or not isinstance(commit, str)
+                    or not RESOLVE_SENTINEL.match(commit)
+                    or not isinstance(file_path, str)
+                    or not file_path
+                    or not isinstance(size, int)
+                    or isinstance(size, bool)
+                    or size < 0
+                ):
+                    continue
+                expected = _trusted_sha256(manifest.get("expected_sha256"))
+                if not expected:
+                    continue
+                key = (repo_type, repo_id, commit)
+                infohashes.setdefault(key, set()).add(ih)
+                grouped.setdefault(key, []).append(
+                    BtFileContext(
+                        repo_type=repo_type,
+                        org=(repo_id.split("/", 1)[0] if "/" in repo_id else None),
+                        repo=(repo_id.split("/", 1)[1] if "/" in repo_id else repo_id),
+                        commit=commit,
+                        file_path=file_path,
+                        file_size=size,
+                        expected_sha256=expected,
+                    )
+                )
+        return grouped, infohashes
 
     # ------------------------------------------------------- rehydration
 
@@ -328,7 +415,11 @@ class Seeder:
         return True
 
     async def _seed_candidates(
-        self, grouped: Dict[Tuple[str, str, str], List[BtFileContext]], seed_ratio: int
+        self,
+        grouped: Dict[Tuple[str, str, str], List[BtFileContext]],
+        seed_ratio: int,
+        origin: Optional[str] = None,
+        prefer_infohashes: Optional[Dict[Tuple[str, str, str], set]] = None,
     ) -> None:
         import httpx
 
@@ -355,6 +446,11 @@ class Seeder:
                         listings = []
                     if listings:
                         break
+                prefer = (prefer_infohashes or {}).get((repo_type, repo_id, commit))
+                if prefer:
+                    # Prefer listings whose torrent matches the verified data's
+                    # infohash (P1-C); stable sort keeps provider order otherwise.
+                    listings = sorted(listings, key=lambda l: l.infohash_v1 not in prefer)
                 for listing in listings:
                     if self._stopped:
                         return
@@ -367,11 +463,16 @@ class Seeder:
                         continue
                     if torrent_bytes is None:
                         continue
-                    if await self._maybe_seed(listing, torrent_bytes, ctxs, seed_ratio):
+                    if await self._maybe_seed(listing, torrent_bytes, ctxs, seed_ratio, origin=origin):
                         break
 
     async def _maybe_seed(
-        self, listing: TorrentListing, torrent_bytes: bytes, ctxs: List[BtFileContext], seed_ratio: int
+        self,
+        listing: TorrentListing,
+        torrent_bytes: bytes,
+        ctxs: List[BtFileContext],
+        seed_ratio: int,
+        origin: Optional[str] = None,
     ) -> bool:
         """Complete-torrent-only: every non-pad file present+complete+sha-verified.
 
@@ -386,7 +487,11 @@ class Seeder:
         if ti_paths is None:
             return False
         entries, save_path, root_name = ti_paths
-        cache_by_path = {c.file_path: c for c in ctxs}
+        # Swarm-origin (P1-C): never materialize from the cache; every file
+        # must already be present and verified in the BT dir (P1-B path).
+        cache_by_path: Dict[str, BtFileContext] = (
+            {} if origin == "swarm" else {c.file_path: c for c in ctxs}
+        )
 
         ok = True
         # Final files this attempt created (not short-circuited pre-existing
@@ -459,7 +564,7 @@ class Seeder:
             await self._cleanup_failed_attempt(save_path, infohash_v1, created)
             return False
         self._state[infohash_v1] = {
-            "origin": "hf" if any(c.file_path in cache_by_path for c in ctxs) else "swarm",
+            "origin": origin or ("hf" if cache_by_path else "swarm"),
             "upload_at_seed_start": baseline,
             # Listing identity for post-restart rehydration (P1-3).
             "source": listing.source,
