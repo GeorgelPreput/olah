@@ -249,20 +249,23 @@ class Seeder:
         prepared = engine._prepare_torrent(listing, torrent_bytes, None)
         if prepared is None:
             return False
-        infohash_v1, _target_index = prepared
+        infohash_v1, _target_index, _target_full_rel = prepared
         ti_paths = self._torrent_paths(engine, torrent_bytes)
         if ti_paths is None:
             return False
-        entries, save_path = ti_paths
+        entries, save_path, root_name = ti_paths
         cache_by_path = {c.file_path: c for c in ctxs}
 
         ok = True
         for index, (rel_path, size, flags) in enumerate(entries):
             if bt_verify.is_pad_entry(rel_path, flags):
                 continue
-            ctx = cache_by_path.get(rel_path)
+            # Entries are disk-relative (root-name prefixed for multi-file
+            # torrents); the cache is keyed HF-relative.
+            ctx = cache_by_path.get(bt_verify.hf_relative_path(rel_path, root_name))
             if ctx is not None:
                 # HF-origin: materialize into the BT dir with streaming SHA verify.
+                # rel_path is the full disk-relative path libtorrent writes.
                 if not self._materialize_from_cache(ctx, infohash_v1, rel_path, size):
                     ok = False
                     break
@@ -451,7 +454,11 @@ def _iter_stream_sync(cache: OlahCache, size: int, chunk: int = 1024 * 1024):
 
 
 def _torrent_paths(engine, torrent_bytes: bytes):
-    """Parse torrent entries + validated save_path without libtorrent on the loop."""
+    """Parse torrent entries + save_path + root name without libtorrent on the loop.
+
+    Returns (entries, save_path, root_name); entries are disk-relative paths
+    (root-name prefixed for multi-file torrents).
+    """
     import concurrent.futures
 
     def parse():
@@ -467,7 +474,8 @@ def _torrent_paths(engine, torrent_bytes: bytes):
             except Exception:
                 flags = int(getattr(fs.file_flags(i), "value", 0))
             entries.append((fs.file_path(i), fs.file_size(i), flags))
-        return entries, engine.torrents_dir(str(ti.info_hash()).lower())
+        root_name = str(ti.name())
+        return entries, engine.torrents_dir(str(ti.info_hash()).lower()), root_name
 
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:

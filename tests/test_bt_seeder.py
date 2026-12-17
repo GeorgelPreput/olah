@@ -249,7 +249,7 @@ async def test_maybe_seed_requires_every_file(tmp_path):
     payload = b"hello world payload"
     ctx = _materialize_ctx(tmp_path, payload, SHA, file_path="model.bin")
     manager = FakeManager(tmp_path)
-    manager.prepared = ("1" * 40, -1)
+    manager.prepared = ("1" * 40, -1, None)
     seeder = _seeder(manager)
     listing = make_listing(files=[
         TorrentFile(path="model.bin", size=len(payload), sha256=SHA),
@@ -264,17 +264,50 @@ async def test_maybe_seed_requires_every_file(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_maybe_seed_matches_hf_relative_under_root_dir(tmp_path):
+    """Multi-file torrent: entries are root-name-prefixed on disk; the cache
+    is keyed HF-relative. Lookup must strip the root and materialization must
+    write the full disk path."""
+    payload = b"hello world payload"
+    other = b"other payload"
+    other_sha = hashlib.sha256(other).hexdigest()
+    ctx1 = _materialize_ctx(tmp_path, payload, SHA, file_path="model.bin")
+    ctx2 = _materialize_ctx(tmp_path, other, other_sha, file_path="other.bin")
+    manager = FakeManager(tmp_path)
+    manager.prepared = ("1" * 40, -1, None)
+    seeder = _seeder(manager)
+    root = "org--repo@abc123def4"
+    seeder._torrent_paths = lambda engine, tb: (
+        [
+            (root + "/model.bin", len(payload), 0),
+            (root + "/other.bin", len(other), 0),
+        ],
+        manager.torrents_dir("1" * 40),
+        root,
+    )
+    listing = make_listing()
+    seeded = await seeder._maybe_seed(listing, b"t", [ctx1, ctx2], seed_ratio=1)
+    assert seeded is True
+    assert manager.seeded == ["1" * 40]
+    # Files written at the full disk path libtorrent expects.
+    base = Path(manager.torrents_dir("1" * 40)) / root
+    assert (base / "model.bin").read_bytes() == payload
+    assert (base / "other.bin").read_bytes() == other
+
+
+@pytest.mark.asyncio
 async def test_maybe_seed_single_file_adds_seed_and_state(tmp_path):
     payload = b"hello world payload"
     ctx = _materialize_ctx(tmp_path, payload, SHA, file_path="model.bin")
     manager = FakeManager(tmp_path)
-    manager.prepared = ("1" * 40, -1)
+    manager.prepared = ("1" * 40, -1, None)
     seeder = _seeder(manager)
     # Patch the torrent parser (real one needs libtorrent): the torrent has
-    # exactly one non-pad file, model.bin.
+    # exactly one non-pad file, model.bin (single-file: no root-dir prefix).
     seeder._torrent_paths = lambda engine, tb: (
         [("model.bin", len(payload), 0)],
         manager.torrents_dir("1" * 40),
+        "model.bin",
     )
     listing = make_listing()
     # The torrent's single file is materialized from the complete cache.
