@@ -690,21 +690,26 @@ def test_job_with_queued_sibling_not_retired(tmp_path):
 
 
 def test_deferred_children_behind_seed_handle_not_retired(tmp_path):
-    """P2-2 + P1-5: a job deferred behind a live seed handle keeps its queued
-    children and interest; retirement must not fire on the deferral path."""
+    """P2-2 + P2-5: activating a queued child behind a live seed handle evicts
+    the seed (cleanup=False) and runs the child; siblings stay queued with
+    their interest held and the job is not retired mid-queue."""
     manager = make_manager(tmp_path)
     job, c1, c2 = _job_with_children()
     manager._torrent_jobs[job.infohash_v1] = job
     manager._interest[c1.ctx.dedup_key()] = 1
     manager._interest[c2.ctx.dedup_key()] = 1
     manager._seed_handles[job.infohash_v1] = object()  # live seed handle owns the slot
+    session = _FakeAddSession()
 
-    manager._handle_command(None, None, ("activate_next", job.infohash_v1))
+    manager._handle_command(session, _FakeAddLt(), ("activate_next", job.infohash_v1))
 
+    assert manager._seed_handles == {}  # seed evicted so the fetch can proceed
+    assert session.removed  # seed handle removed, not leaked
     assert manager._torrent_jobs.get(job.infohash_v1) is job
-    assert job.active is None
-    assert len(job.children) == 2
+    assert job.active is c1
+    assert len(job.children) == 1  # c2 still queued
     assert c1.ctx.dedup_key() in manager._interest
+    assert c2.ctx.dedup_key() in manager._interest
 
 
 class _CycleSession:
@@ -1584,26 +1589,107 @@ def test_torrent_error_fails_active_child(tmp_path):
 # P1-5: seed handle + fetch for the same infohash must not wedge the queue
 # ---------------------------------------------------------------------------
 
-def test_activate_next_child_defers_behind_seed_handle(tmp_path):
+def test_fetch_child_evicts_forever_seed_and_proceeds(tmp_path):
     manager = make_manager(tmp_path)
     infohash = "a" * 40
     listing = make_listing(infohash)
     ctx = make_ctx()
     job = TorrentJob(infohash, listing, b"torrent-bytes")
     manager._torrent_jobs[infohash] = job
-    manager._seed_handles[infohash] = _FakeHandle(infohash)
-    session = _FakeAddSession()
+    seed_handle = _FakeHandle(infohash)
+    manager._seed_handles[infohash] = seed_handle
+    manager._seed_totals[infohash] = 100
+    manager._seed_baselines[infohash] = 5
+    manager._seed_status[infohash] = {"infohash": infohash}
+    # Materialized seed data must survive the eviction.
+    data_file = os.path.join(manager.torrents_dir(infohash), "model.safetensors")
+    os.makedirs(manager.torrents_dir(infohash), exist_ok=True)
+    with open(data_file, "wb") as f:
+        f.write(b"seeded-data")
 
-    # GET for another file of a torrent that is currently seeding: the child
-    # must be queued without touching add_torrent (no duplicate handle).
+    # Ordered event log: the seed removal must complete before the fetch add
+    # (duplicate add is only safe after the handle is gone).
+    session = _FakeAddSession()
+    events = []
+    real_remove, real_add = session.remove_torrent, session.add_torrent
+    session.remove_torrent = lambda h: (events.append("remove"), real_remove(h))
+    session.add_torrent = lambda atp: (events.append("add"), real_add(atp))[1]
+
+    # GET for another file of a torrent that is currently Forever-seeding:
+    # the seed handle is evicted (cleanup=False) and the child runs.
     manager._start_child(
         session, _FakeAddLt(), infohash, listing, b"torrent-bytes", ctx, 0, None, generation=1
     )
-    assert len(job.children) == 1  # deferred, still queued
-    assert job.active is None  # never marked active in a stuck state
-    assert job.state == TorrentJobState.ADDING
-    assert session.added == []  # no fetch handle added while seeding
-    assert manager._interest[ctx.dedup_key()] == 1
+    assert manager._seed_handles == {}  # seed slot freed before add
+    assert manager._seed_totals == {} and manager._seed_baselines == {}
+    assert manager._seed_status == {}
+    assert events == ["remove", "add"]  # no duplicate add while seed present
+    assert session.removed == [seed_handle]
+    assert len(session.added) == 1
+    assert job.active is not None  # child proceeded through activation
+    assert job.state == TorrentJobState.FETCHING
+    assert job.handle is not None
+    assert manager._interest[ctx.dedup_key()] == 1  # owned by the live child
+    assert os.path.exists(data_file)  # cleanup=False: data preserved
+
+
+def test_fetch_child_completes_and_leaves_no_orphans(tmp_path):
+    manager = make_manager(tmp_path)
+    infohash = "a" * 40
+    listing = make_listing(infohash)
+    ctx = make_ctx()
+    job = TorrentJob(infohash, listing, b"torrent-bytes")
+    child = FetchChild(ctx, listing, b"torrent-bytes", generation=1)
+    child.file_index = 0
+    job.children.append(child)
+    manager._torrent_jobs[infohash] = job
+    manager._interest[ctx.dedup_key()] = 1
+    seed_handle = _FakeHandle(infohash)
+    manager._seed_handles[infohash] = seed_handle
+    session = _FakeAddSession()
+
+    manager._activate_next_child(session, _FakeAddLt(), job)
+    assert job.active is child
+    assert len(session.added) == 1
+
+    # Child finishes: interest released, nothing orphaned. The fetch handle
+    # is dropped first, as the alert chain does before retirement (P2-2).
+    job.handle = None
+    manager._finish_child(job, child, ok=True)
+    assert manager._interest == {}
+    assert manager._torrent_jobs.get(infohash) is None
+    assert manager._seed_handles == {}
+    with pytest.raises(queue.Empty):
+        manager._cmd_queue.get_nowait()
+
+
+def test_forever_seed_keeps_running_without_fetch(tmp_path):
+    manager = make_manager(tmp_path)
+    infohash = "a" * 40
+    seed_handle = _FakeHandle(infohash)
+    manager._seed_handles[infohash] = seed_handle
+    session = _FakeAddSession()
+
+    # Session-loop sweep with no queued children anywhere: the Forever seed
+    # must not be touched.
+    manager._wake_deferred_children()
+    assert manager._cmd_queue.qsize() == 0
+    assert manager._seed_handles == {infohash: seed_handle}
+    assert session.removed == []
+    assert session.added == []
+
+    # A fetch for an unrelated infohash must not stop this seed either.
+    other = "b" * 40
+    other_listing = make_listing(other)
+    other_ctx = make_ctx()
+    other_job = TorrentJob(other, other_listing, b"torrent-bytes")
+    manager._torrent_jobs[other] = other_job
+    manager._start_child(
+        session, _FakeAddLt(), other, other_listing, b"torrent-bytes",
+        other_ctx, 0, None, generation=1
+    )
+    assert manager._seed_handles == {infohash: seed_handle}
+    assert session.removed == []
 
 
 def test_deferred_child_activates_after_seed_handle_removed(tmp_path):

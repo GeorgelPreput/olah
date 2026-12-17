@@ -1331,13 +1331,19 @@ class BtManager:
                 self._torrent_jobs.pop(job.infohash_v1, None)
                 return
             # One libtorrent handle per infohash: a live seed handle owns the
-            # slot, so keep the child queued (interest held) instead of tripping
-            # a duplicate-torrent error that would wedge the job (P1-5). The
-            # session-loop sweep wakes deferred children once the handle is gone.
-            if job.infohash_v1 in self._seed_handles:
-                return
+            # slot (P1-5). A queued fetch outranks seeding (P2-5): evict the
+            # seed handle instead of deferring forever behind an unstoppable
+            # ratio=-1 Forever seed. cleanup=False keeps data and resume file;
+            # the normal seed scan/rehydration re-adds it when allowed.
+            stop_seed = job.infohash_v1 in self._seed_handles
             child = job.children.popleft()
             job.active = child
+        if stop_seed:
+            # Same thread as add_seed/_seed_tick: the pop under the lock is
+            # synchronous, so the slot is free before add_torrent below.
+            self._remove_seed_handle(session, lt, job.infohash_v1, cleanup=False)
+            if self._loop is not None:
+                self._loop.call_soon_threadsafe(self._on_seed_stopped, job.infohash_v1)
         save_path = self.torrents_dir(job.infohash_v1)
         os.makedirs(save_path, exist_ok=True)
         try:
