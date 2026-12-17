@@ -1,0 +1,1075 @@
+# coding=utf-8
+# Copyright 2024 XiaHan
+#
+# Use of this source code is governed by an MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT.
+
+"""BT engine manager: one optional libtorrent session per process.
+
+Everything libtorrent-related runs on a dedicated daemon thread; async callers
+talk to it through a command queue resolved via ``loop.call_soon_threadsafe``.
+Hashing / block reads / materialization never happen on the session thread --
+they run on a bounded I/O executor and report back with generation tokens so
+stale results are discarded.
+
+Handle ownership invariants (plan section 7):
+* ONE fetch handle per ``infohash_v1`` at a time; file children run FIFO,
+  one active per torrent.
+* A fetch handle is paused, flushed, resume-saved, then REMOVED (files kept)
+  before its file is hashed -- verified manifests stay suspended while any
+  handle for the infohash exists.
+* Re-adding for the next child restores resume data with ALL priorities zero
+  and only the active file enabled, paused + non-auto-managed.
+* Seed handles (PR2) exist only after every fetch child is drained AND every
+  non-pad file is verified.
+"""
+
+import asyncio
+import concurrent.futures
+import json
+import os
+import queue
+import threading
+import time
+import uuid
+from collections import deque
+from typing import Any, Dict, List, Optional, Tuple
+
+import portalocker
+
+from olah.bt import libtorrent_available
+from olah.bt.models import BtFileContext, TorrentListing
+from olah.bt import verify as bt_verify
+from olah.utils.logging import build_logger
+
+logger = build_logger("olah", "olah.log", logger_dir=os.environ.get("OLAH_LOG_PATH", "./logs"))
+
+
+class TorrentJobState:
+    ADDING = "adding"
+    FETCHING = "fetching"
+    FLUSHING = "flushing"
+    SAVING_RESUME = "saving_resume"
+    REMOVING = "removing"
+    VERIFYING = "verifying"
+    DONE = "done"
+    FAILED = "failed"
+
+
+class FetchChild:
+    def __init__(self, ctx: BtFileContext, listing: TorrentListing, torrent_bytes: bytes, generation: int) -> None:
+        self.ctx = ctx
+        self.listing = listing
+        self.torrent_bytes = torrent_bytes
+        self.generation = generation
+        self.file_index = -1
+        self.resume_bytes: Optional[bytes] = None
+        self.manifest: Optional[Dict[str, Any]] = None
+        self.waiters: List[asyncio.Future] = []
+
+
+class TorrentJob:
+    def __init__(self, infohash_v1: str, listing: TorrentListing, torrent_bytes: bytes) -> None:
+        self.infohash_v1 = infohash_v1
+        self.listing = listing
+        self.torrent_bytes = torrent_bytes
+        self.children: deque = deque()
+        self.active: Optional[FetchChild] = None
+        self.state = TorrentJobState.ADDING
+        self.handle = None  # libtorrent torrent_handle while a fetch handle exists
+        self.resume_bytes: Optional[bytes] = None
+        self.error: Optional[str] = None
+        self.generation = 0
+        # Seed handle separation (PR2 uses this gate).
+        self.seed_blocked_reason: Optional[str] = None
+
+
+class BtManager:
+    """Owns the libtorrent session thread, the handle registry, and manifests.
+
+    Importable (and constructible) without libtorrent: without the extra the
+    manager reports ``available=False`` with reason ``libtorrent_missing`` and
+    never starts a session.
+    """
+
+    def __init__(self, config) -> None:
+        self._config = config
+        self._bt_data_path = os.path.realpath(config.bt_data_path)
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._cmd_queue: "queue.Queue" = queue.Queue()
+        self._thread: Optional[threading.Thread] = None
+        self._shutdown_event = threading.Event()
+        self._started = False
+        self._generation = 0
+
+        # Settings (persisted + env precedence).
+        from olah.bt.settings import BtSettings
+
+        self.settings = BtSettings(self._bt_data_path)
+
+        # Handle registry keyed by infohash_v1 (engine thread only).
+        self._torrent_jobs: Dict[str, TorrentJob] = {}
+        # Per-file interest refcounts (engine thread only).
+        self._interest: Dict[str, int] = {}
+
+        # Verified manifest index: dedup_key -> info (request thread safe via _state_lock).
+        self._state_lock = threading.Lock()
+        self._verified: Dict[str, Dict[str, Any]] = {}
+
+        # Availability.
+        self._available = False
+        self._unavailable_reason: Optional[str] = None
+
+        # Counters.
+        self._uploaded_bytes = 0
+        self._downloaded_bytes = 0
+
+        # Worker registry / owner lock.
+        self._worker_id = str(uuid.uuid4())
+        self._worker_path: Optional[str] = None
+        self._owner_fh = None
+        self._heartbeat_stop = threading.Event()
+
+        # Bounded I/O executor for hashing/manifest work (never on session thread).
+        self._io_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=2, thread_name_prefix="olah-bt-io"
+        )
+
+        # Providers (created in start(); catalog dir under bt_data_path).
+        self._providers: Dict[str, Any] = {}
+        self._http: Optional[Any] = None
+
+        # Seeder hook (PR2). PR1 leaves this None.
+        self.seeder = None
+
+    # ------------------------------------------------------------------ paths
+
+    @property
+    def bt_data_path(self) -> str:
+        return self._bt_data_path
+
+    def torrents_dir(self, infohash: str) -> str:
+        return os.path.join(self._bt_data_path, "torrents", infohash)
+
+    def resume_path(self, infohash: str) -> str:
+        return os.path.join(self._bt_data_path, "resume", f"{infohash}.resume")
+
+    def verified_manifest_path(self, infohash: str, ctx: BtFileContext) -> str:
+        key = bt_verify.safe_file_key(ctx.file_path)
+        return os.path.join(bt_verify.manifest_dir(self._bt_data_path, infohash), key)
+
+    def _verified_file_on_disk(self, infohash: str, rel_path: str) -> str:
+        return os.path.join(self.torrents_dir(infohash), *rel_path.split("/"))
+
+    # ------------------------------------------------------------ lifecycle
+
+    @staticmethod
+    def validate_paths(config) -> None:
+        """bt_data_path and repos_path must not be nested either way."""
+        repos = os.path.realpath(config.repos_path)
+        btd = os.path.realpath(config.bt_data_path)
+        if btd == repos:
+            raise ValueError("bt-data-path must differ from repos-path")
+        if btd.startswith(repos + os.sep) or repos.startswith(btd + os.sep):
+            raise ValueError(
+                f"bt-data-path ({btd}) and repos_path ({repos}) must not be nested; "
+                "cache eviction must never see BT data."
+            )
+
+    async def start(self) -> None:
+        """Register worker, take the owner lock, and start the session thread.
+
+        Never raises for 'expected' unavailability (missing libtorrent, owner
+        lock held, multi-worker): those set available=False with a reason.
+        Config errors (nesting) DO raise -- the operator must fix the config.
+        """
+        self.validate_paths(self._config)
+        if self._started:
+            return
+        self._loop = asyncio.get_running_loop()
+        if not libtorrent_available():
+            self._set_unavailable("libtorrent_missing")
+            return
+        if os.environ.get("OLAH_BT_DISABLED") == "1":
+            self._set_unavailable("multi_worker")
+            return
+        os.makedirs(self._bt_data_path, exist_ok=True)
+        for sub in ("torrents", "verified", "catalog", "resume", "workers"):
+            os.makedirs(os.path.join(self._bt_data_path, sub), exist_ok=True)
+
+        # Worker registry: only one fresh worker may run BT.
+        self._worker_path = os.path.join(self._bt_data_path, "workers", f"{self._worker_id}.json")
+        self._write_worker_file()
+        threading.Thread(target=self._heartbeat_loop, daemon=True, name="olah-bt-heartbeat").start()
+
+        # Grace: give other starting workers time to register (direct uvicorn
+        # workers all import this module around the same moment).
+        grace = max(0, int(getattr(self._config, "bt_worker_grace", 5)))
+        if grace:
+            await asyncio.sleep(grace)
+        if not self._only_fresh_worker():
+            self._set_unavailable("multi_worker")
+            self._remove_worker_file()
+            return
+
+        # Owner lock: two Olah instances sharing one bt-data-path is fatal.
+        owner_path = os.path.join(self._bt_data_path, "owner.lock")
+        self._owner_fh = open(owner_path, "a+")
+        try:
+            portalocker.lock(self._owner_fh, portalocker.LOCK_EX | portalocker.LOCK_NB)
+        except portalocker.LockException:
+            self._owner_fh.close()
+            self._owner_fh = None
+            self._set_unavailable("owner_lock")
+            self._remove_worker_file()
+            return
+
+        self._load_verified_index()
+        self._thread = threading.Thread(target=self._session_main, daemon=True, name="olah-bt-session")
+        self._thread.start()
+        self._started = True
+        self._set_available()
+        # Async HTTP client for catalog providers.
+        import httpx
+
+        self._http = httpx.AsyncClient(timeout=30)
+
+        # PR2 hook: seeding scanner.
+        if self.seeder is not None:
+            await self.seeder.start()
+
+    async def shutdown(self) -> None:
+        """Stop jobs, remove handles, save state, close session, release guards."""
+        if self.seeder is not None:
+            try:
+                await self.seeder.shutdown()
+            except Exception:
+                logger.exception("BT seeder shutdown failed")
+        if self._http is not None:
+            try:
+                await self._http.aclose()
+            except Exception:
+                pass
+            self._http = None
+        if self._thread is not None:
+            self._generation += 1
+            self._cmd_queue.put(("shutdown", self._generation))
+            self._thread.join(timeout=15)
+            self._thread = None
+        self._io_executor.shutdown(wait=False)
+        if self._worker_path is not None:
+            self._remove_worker_file()
+        if self._owner_fh is not None:
+            try:
+                portalocker.unlock(self._owner_fh)
+            except Exception:
+                pass
+            self._owner_fh.close()
+            self._owner_fh = None
+        self._started = False
+        self._set_unavailable("shutdown")
+
+    # ------------------------------------------------------- availability
+
+    def _set_unavailable(self, reason: str) -> None:
+        with self._state_lock:
+            self._available = False
+            self._unavailable_reason = reason
+
+    def _set_available(self) -> None:
+        with self._state_lock:
+            self._available = True
+            self._unavailable_reason = None
+
+    def is_available(self) -> bool:
+        with self._state_lock:
+            return self._available
+
+    def unavailable_reason(self) -> Optional[str]:
+        with self._state_lock:
+            return self._unavailable_reason
+
+    async def effective_settings(self) -> Tuple[bool, int, Dict[str, bool]]:
+        """(use_bt, seed_ratio, env_overrides); ValueError propagates to caller."""
+        return self.settings.effective()
+
+    # ---------------------------------------------------- worker registry
+
+    def _write_worker_file(self) -> None:
+        if self._worker_path is None:
+            return
+        with open(self._worker_path, "w", encoding="utf-8") as f:
+            json.dump({"uuid": self._worker_id, "pid": os.getpid(), "start_time": time.time()}, f)
+
+    def _remove_worker_file(self) -> None:
+        if self._worker_path is None:
+            return
+        try:
+            os.remove(self._worker_path)
+        except OSError:
+            pass
+
+    def _heartbeat_loop(self) -> None:
+        while not self._heartbeat_stop.wait(timeout=2.0):
+            if self._worker_path is not None:
+                try:
+                    os.utime(self._worker_path, None)
+                except OSError:
+                    return
+
+    @staticmethod
+    def _fresh_workers(bt_data_path: str, max_age: float = 6.0) -> int:
+        workers_dir = os.path.join(bt_data_path, "workers")
+        try:
+            names = os.listdir(workers_dir)
+        except OSError:
+            return 0
+        now = time.time()
+        fresh = 0
+        for name in names:
+            if not name.endswith(".json"):
+                continue
+            path = os.path.join(workers_dir, name)
+            try:
+                if now - os.stat(path).st_mtime <= max_age:
+                    fresh += 1
+                elif now - os.stat(path).st_mtime > 300:
+                    os.remove(path)  # stale
+            except OSError:
+                continue
+        return fresh
+
+    def _only_fresh_worker(self) -> bool:
+        return self._fresh_workers(self._bt_data_path) <= 1
+
+    # ---------------------------------------------------- verified index
+
+    def _load_verified_index(self) -> None:
+        verified_root = os.path.join(self._bt_data_path, "verified")
+        index: Dict[str, Dict[str, Any]] = {}
+        try:
+            infohashes = os.listdir(verified_root)
+        except OSError:
+            infohashes = []
+        for ih in infohashes:
+            ih_dir = os.path.join(verified_root, ih)
+            if not os.path.isdir(ih_dir):
+                continue
+            for name in os.listdir(ih_dir):
+                path = os.path.join(ih_dir, name)
+                manifest = bt_verify.load_manifest(path)
+                if manifest is None:
+                    continue
+                key = self._dedup_key_from_manifest(manifest)
+                if key:
+                    index[key] = {
+                        "manifest_path": path,
+                        "infohash_v1": ih,
+                        "manifest": manifest,
+                    }
+        with self._state_lock:
+            self._verified = index
+
+    @staticmethod
+    def _dedup_key_from_manifest(manifest: Dict[str, Any]) -> Optional[str]:
+        try:
+            return "|".join(
+                [
+                    manifest["repo_type"],
+                    manifest["repo_id"],
+                    manifest["commit"],
+                    manifest["file_path"],
+                    manifest["expected_sha256"],
+                ]
+            )
+        except KeyError:
+            return None
+
+    def get_verified(self, ctx: BtFileContext) -> Optional[Dict[str, Any]]:
+        """Manifest info for ctx, or None. Suspended while any fetch handle
+        for its infohash exists; stat must still match."""
+        with self._state_lock:
+            info = self._verified.get(ctx.dedup_key())
+        if info is None:
+            return None
+        with self._state_lock:
+            job = self._torrent_jobs.get(info["infohash_v1"])
+            if job is not None and job.handle is not None:
+                return None  # suspended: fetch handle active
+        manifest = info["manifest"]
+        file_path = self._verified_file_on_disk(info["infohash_v1"], manifest["validated_relative_path"])
+        if not bt_verify.manifest_stat_ok(manifest, file_path):
+            return None
+        info = dict(info)
+        info["file_path_on_disk"] = file_path
+        return info
+
+    # -------------------------------------------------------- triggering
+
+    def trigger_acquisition(self, ctx: BtFileContext) -> None:
+        """Fire-and-forget background acquisition for an eligible GET.
+
+        Errors are logged; the HTTP response streaming is never affected.
+        """
+        if self._loop is None or self._thread is None:
+            return
+        asyncio.run_coroutine_threadsafe(self._acquire(ctx), self._loop)
+
+    async def _acquire(self, ctx: BtFileContext) -> None:
+        generation = self._generation
+        try:
+            use_bt, _seed_ratio, _ = await self.effective_settings()
+        except ValueError as e:
+            logger.warning(f"BT settings invalid: {e}")
+            return
+        if not use_bt or not self.is_available():
+            return
+        if not self._eligible_size(ctx.file_size):
+            return
+        await self._enqueue_fetch(ctx, generation)
+
+    def _eligible_size(self, file_size: int) -> bool:
+        if file_size < 0:
+            return False
+        max_size = self._config.bt_max_size
+        if max_size is not None and file_size > max_size:
+            return False
+        return True
+
+    async def _enqueue_fetch(self, ctx: BtFileContext, generation: int) -> None:
+        assert self._loop is not None and self._http is not None
+        from olah.bt.catalogs import build_providers
+
+        providers = build_providers(self._config, self._bt_data_path)
+        listing: Optional[TorrentListing] = None
+        torrent_bytes: Optional[bytes] = None
+        source_names = [s.strip() for s in self._config.bt_sources.split(",") if s.strip()]
+        for name in source_names:
+            provider = providers.get(name)
+            if provider is None:
+                continue
+            try:
+                listing = await provider.resolve(self._http, ctx)
+            except Exception:
+                logger.exception(f"BT provider {name} resolve failed")
+                listing = None
+            if listing is None:
+                continue
+            torrent_bytes = await provider.fetch_torrent_bytes(self._http, listing)
+            if torrent_bytes is None:
+                listing = None
+                continue
+            break
+        if listing is None or torrent_bytes is None:
+            return
+        # Torrent-level pre-verification (uses libtorrent; must not run on the
+        # request loop for large payloads, but torrent files are <=32MiB and
+        # parsing is fast; still, run it in the executor).
+        try:
+            prepared = await self._loop.run_in_executor(
+                self._io_executor,
+                self._prepare_torrent,
+                listing,
+                torrent_bytes,
+                ctx,
+            )
+        except Exception as e:
+            logger.warning(f"BT torrent rejected for {ctx.repo_id}:{ctx.file_path}: {e}")
+            await self._negative_cache_exact(listing, ctx)
+            return
+        if prepared is None:
+            return
+        infohash_v1, file_index = prepared
+        future: asyncio.Future = self._loop.create_future()
+        self._cmd_queue.put(("enqueue", generation, infohash_v1, listing, torrent_bytes, ctx, file_index, future))
+        try:
+            await future
+        except asyncio.CancelledError:
+            raise
+
+    async def _negative_cache_exact(self, listing: TorrentListing, ctx: BtFileContext) -> None:
+        # Exact (provider, infohash, file identity) tuple; long/permanent.
+        from olah.bt.catalogs import NegativeCache
+
+        if not hasattr(self, "_exact_negative"):
+            self._exact_negative = NegativeCache()
+        await self._exact_negative.set(
+            NegativeCache.key(listing.source, listing.infohash_v1, ctx),
+            ttl=float(self._config.bt_negative_ttl),
+        )
+
+    def _prepare_torrent(self, listing: TorrentListing, torrent_bytes: bytes, ctx: BtFileContext) -> Optional[Tuple[str, int]]:
+        """Parse + validate torrent bytes before libtorrent ever adds them.
+
+        Returns (infohash_v1, target_file_index) or None to skip silently.
+        Raises on hard rejection (negative-cache the exact tuple).
+        """
+        import libtorrent as lt
+
+        ti = lt.torrent_info(bytes(torrent_bytes))
+        sha = str(ti.info_hash())
+        if listing.infohash_v1 and sha.lower() != listing.infohash_v1.lower():
+            raise ValueError(f"infohash mismatch: listing {listing.infohash_v1} vs torrent {sha}")
+        fs = ti.files()
+        entries = []
+        for i in range(fs.num_files()):
+            flags = 0
+            try:
+                flags = int(fs.file_flags(i))
+            except Exception:
+                flags = int(getattr(fs.file_flags(i), "value", 0))
+            entries.append((fs.file_path(i), fs.file_size(i), flags))
+        save_path = self.torrents_dir(sha.lower())
+        validated = bt_verify.validate_torrent_entries(entries, save_path)
+        # Confirm the target file inside the torrent: path + size (+ sha when
+        # the listing provides one for it).
+        target_index = -1
+        for i, (rel_path, _size, flags) in enumerate(entries):
+            if bt_verify.is_pad_entry(rel_path, flags):
+                continue
+            v = validated.pop(0)
+            if v != ctx.file_path:
+                continue
+            if fs.file_size(i) != ctx.file_size:
+                raise ValueError(
+                    f"torrent size mismatch for {ctx.file_path}: {fs.file_size(i)} vs {ctx.file_size}"
+                )
+            for f in listing.files:
+                if f.path == ctx.file_path and f.sha256 and f.sha256.lower() != ctx.expected_sha256:
+                    raise ValueError(f"listing sha mismatch for {ctx.file_path}")
+            target_index = i
+            break
+        if target_index < 0:
+            raise ValueError(f"target file {ctx.file_path} not in torrent")
+        return sha.lower(), target_index
+
+    # -------------------------------------------------- request-path API
+
+    async def read_verified_block(
+        self, ctx: BtFileContext, block_index: int, block_start: int, block_end: int
+    ) -> Optional[bytes]:
+        """Read a verified BT file's block slice, digest-checked, threadpool.
+
+        Returns None on ANY problem (the caller falls back to HTTP). Never
+        raises. Called under the per-block .dl.lock before HTTP.
+        """
+        info = self.get_verified(ctx)
+        if info is None:
+            return None
+        manifest = info["manifest"]
+        if block_index >= len(manifest.get("block_digests", [])):
+            return None
+        expected = manifest["block_digests"][block_index]
+        file_path = info["file_path_on_disk"]
+        loop = asyncio.get_running_loop()
+        try:
+            data = await loop.run_in_executor(
+                self._io_executor,
+                self._read_block_from_file,
+                file_path,
+                block_start,
+                block_end,
+                expected,
+            )
+        except Exception:
+            return None
+        return data
+
+    @staticmethod
+    def _read_block_from_file(file_path: str, start: int, end: int, expected_digest: str) -> bytes:
+        import hashlib
+
+        h = hashlib.sha256()
+        out = bytearray()
+        with open(file_path, "rb") as f:
+            f.seek(start)
+            remaining = end - start
+            while remaining > 0:
+                chunk = f.read(min(1024 * 1024, remaining))
+                if not chunk:
+                    raise OSError("short read")
+                remaining -= len(chunk)
+                h.update(chunk)
+                out += chunk
+        if h.hexdigest() != expected_digest:
+            raise ValueError("block digest mismatch")
+        return bytes(out)
+
+    def notify_cache_complete(self, ctx: BtFileContext) -> None:
+        """Olah cache fully covers the file: cancel any BT child (dedup bandwidth)."""
+        if self._thread is None:
+            return
+        self._cmd_queue.put(("cache_complete", self._generation, ctx.dedup_key()))
+
+    def is_fetching(self, ctx: BtFileContext) -> bool:
+        with self._state_lock:
+            return ctx.dedup_key() in self._interest
+
+    # ------------------------------------------------------------- status
+
+    def status(self) -> Dict[str, Any]:
+        with self._state_lock:
+            jobs = []
+            for job in self._torrent_jobs.values():
+                files = []
+                child = job.active
+                if child is not None:
+                    files.append(child.ctx.file_path)
+                for c in job.children:
+                    files.append(c.ctx.file_path)
+                jobs.append({"infohash": job.infohash_v1, "state": job.state, "files": files})
+            return {
+                "torrents_active": len(self._torrent_jobs),
+                "uploaded_bytes": self._uploaded_bytes,
+                "downloaded_bytes": self._downloaded_bytes,
+                "bt_data_bytes": self._bt_data_size(),
+                "jobs": jobs,
+            }
+
+    def _bt_data_size(self) -> int:
+        from olah.utils.disk_utils import get_folder_size
+
+        return get_folder_size(self._bt_data_path)
+
+    def api_status(self) -> Dict[str, Any]:
+        """Full GET /api/settings/bt payload shape (settings + status)."""
+        stored = self.settings.stored()
+        use_bt, seed_ratio, overrides = self.settings.effective()
+        return {
+            "stored": stored,
+            "effective": {"use_bt": use_bt, "seed_ratio": seed_ratio},
+            "env_overrides": overrides,
+            "available": self.is_available(),
+            "unavailable_reason": self.unavailable_reason(),
+            "writable": bool(getattr(self._config, "bt_settings_writable", True)),
+            "valid_seed_ratios": [0, 1, 2, 5, 10, -1],
+            "status": self.status(),
+        }
+
+    async def apply_settings(self, use_bt: Optional[bool], seed_ratio: Optional[int]) -> Dict[str, Any]:
+        """Persist + apply; env-locked fields are rejected by the route."""
+        if use_bt is not None:
+            self.settings.set(use_bt=use_bt)
+        if seed_ratio is not None:
+            self.settings.set(seed_ratio=seed_ratio)
+        self.settings.save()
+        if not use_bt if use_bt is not None else False:
+            # use_bt=false: abort jobs, remove handles, discard partials, stop seeds.
+            if self._thread is not None:
+                future: asyncio.Future = self._loop.create_future()
+                self._cmd_queue.put(("disable", self._generation, future))
+                try:
+                    await future
+                except asyncio.CancelledError:
+                    raise
+        if self.seeder is not None:
+            await self.seeder.on_settings_changed()
+        return self.api_status()
+
+    # ================================================================ session thread
+
+    def _session_main(self) -> None:
+        import libtorrent as lt
+
+        settings = lt.settings_pack()
+        settings["listen_interfaces"] = f"0.0.0.0:{int(self._config.bt_listen_port)}"
+        settings["user_agent"] = f"olah/{_olah_version()}"
+        settings["enable_dht"] = bool(self._config.bt_dht)
+        session = lt.session(settings)
+
+        alert_mask = (
+            lt.alert.category_t.status_notification
+            | lt.alert.category_t.error_notification
+            | lt.alert.category_t.storage_notification
+        )
+        session.apply_settings({lt.settings_pack.alert_mask: int(alert_mask)})
+
+        last_multi_check = 0.0
+        while True:
+            # Commands first (non-blocking).
+            while True:
+                try:
+                    cmd = self._cmd_queue.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    if not self._handle_command(session, lt, cmd):
+                        session = None
+                        return
+                except Exception:
+                    logger.exception("BT engine command failed")
+            # Alerts (poll up to 1s).
+            alert = session.wait_for_alert(1000)
+            if alert is not None:
+                for a in session.pop_alerts():
+                    self._handle_alert(session, lt, a)
+            now = time.monotonic()
+            if now - last_multi_check > 5.0:
+                last_multi_check = now
+                if not self._only_fresh_worker():
+                    logger.warning("BT: another worker appeared; stopping BT in this process.")
+                    self._teardown_session(session, lt)
+                    self._loop.call_soon_threadsafe(self._set_unavailable, "multi_worker")
+                    return
+
+    def _handle_command(self, session, lt, cmd) -> bool:
+        """Returns False when the thread should exit."""
+        kind = cmd[0]
+        if kind == "shutdown":
+            self._teardown_session(session, lt)
+            return False
+        if kind == "disable":
+            self._teardown_session(session, lt)
+            self._resolve_future(cmd[2], None)
+            return False
+        if kind == "enqueue":
+            _, generation, infohash, listing, torrent_bytes, ctx, file_index, future = cmd
+            if generation != self._generation:
+                self._resolve_future(future, None)
+                return True
+            try:
+                self._start_child(session, lt, infohash, listing, torrent_bytes, ctx, file_index, generation)
+                self._resolve_future(future, None)
+            except Exception as e:
+                logger.exception("BT failed to start child")
+                self._resolve_future(future, e)
+            return True
+        if kind == "cache_complete":
+            _, generation, dedup_key = cmd
+            self._cancel_child_by_key(session, lt, dedup_key, generation)
+            return True
+        if kind == "activate_next":
+            job = self._torrent_jobs.get(cmd[1])
+            if job is not None and job.active is None and job.children:
+                self._activate_next_child(session, lt, job)
+            elif job is not None and job.active is None and not job.children:
+                self._retire_job(session, lt, job)
+            return True
+        if kind == "sha_mismatch":
+            _, infohash, child, message = cmd
+            job = self._torrent_jobs.get(infohash)
+            if job is not None:
+                self._handle_sha_mismatch(session, lt, job, child, message)
+            return True
+        if kind == "child_done":
+            _, infohash, child = cmd
+            job = self._torrent_jobs.get(infohash)
+            if job is not None:
+                self._finish_child(job, child, ok=True)
+            return True
+        return True
+
+    def _resolve_future(self, future: Optional[asyncio.Future], result: Any) -> None:
+        if future is None or future.done():
+            return
+        loop = future.get_loop()
+        if isinstance(result, Exception):
+            loop.call_soon_threadsafe(future.set_exception, result)
+        else:
+            loop.call_soon_threadsafe(future.set_result, result)
+
+    def _teardown_session(self, session, lt) -> None:
+        for job in list(self._torrent_jobs.values()):
+            try:
+                if job.handle is not None:
+                    session.remove_torrent(job.handle)
+            except Exception:
+                pass
+        self._torrent_jobs.clear()
+        self._interest.clear()
+        try:
+            session.pause()
+            session.abort()
+        except Exception:
+            pass
+
+    # ------------------------------------------------------- child engine
+
+    def _start_child(self, session, lt, infohash: str, listing: TorrentListing, torrent_bytes: bytes, ctx: BtFileContext, file_index: int, generation: int) -> None:
+        job = self._torrent_jobs.get(infohash)
+        if job is None:
+            job = TorrentJob(infohash, listing, torrent_bytes)
+            job.generation = generation
+            self._torrent_jobs[infohash] = job
+        child = FetchChild(ctx, listing, torrent_bytes, generation)
+        child.file_index = file_index
+        job.children.append(child)
+        self._interest[ctx.dedup_key()] = self._interest.get(ctx.dedup_key(), 0) + 1
+        if job.active is None:
+            self._activate_next_child(session, lt, job)
+
+    def _activate_next_child(self, session, lt, job: TorrentJob) -> None:
+        if not job.children:
+            self._retire_job(session, lt, job)
+            return
+        child = job.children.popleft()
+        job.active = child
+        save_path = self.torrents_dir(job.infohash_v1)
+        os.makedirs(save_path, exist_ok=True)
+        atp = lt.add_torrent_params()
+        atp.ti = lt.torrent_info(bytes(job.torrent_bytes))
+        atp.save_path = save_path
+        # Fetch handle: never seed_mode; paused + non-auto-managed so we can
+        # set priorities before any piece is written.
+        atp.flags |= lt.torrent_flags.paused
+        atp.flags &= ~lt.torrent_flags.auto_managed
+        if job.resume_bytes is not None:
+            try:
+                atp = lt.read_resume_data(bytes(job.resume_bytes))
+                atp.ti = lt.torrent_info(bytes(job.torrent_bytes))
+                atp.save_path = save_path
+                atp.flags |= lt.torrent_flags.paused
+                atp.flags &= ~lt.torrent_flags.auto_managed
+            except Exception:
+                logger.warning("BT resume data unusable; fresh add")
+        handle = session.add_torrent(atp)
+        # Force ALL priorities zero, enable only the active file, then resume.
+        num_files = atp.ti.files().num_files() if atp.ti is not None else 0
+        try:
+            num_files = handle.torrent_file().files().num_files()
+        except Exception:
+            pass
+        for i in range(num_files):
+            handle.file_priority(i, 0)
+        handle.file_priority(child.file_index, 4)
+        handle.resume()
+        job.handle = handle
+        job.state = TorrentJobState.FETCHING
+
+    def _handle_alert(self, session, lt, alert) -> None:
+        try:
+            if isinstance(alert, lt.torrent_finished_alert):
+                self._on_torrent_finished(session, lt, alert.handle)
+            elif isinstance(alert, lt.cache_flushed_alert):
+                self._on_cache_flushed(session, lt, alert.handle)
+            elif isinstance(alert, lt.save_resume_data_alert):
+                self._on_resume_data(session, lt, alert.handle, alert.params)
+            elif isinstance(alert, lt.torrent_removed_alert):
+                self._on_torrent_removed(alert.handle)
+            elif isinstance(alert, lt.torrent_error_alert):
+                self._on_torrent_error(alert.handle, str(alert.message()))
+            else:
+                # Track counters opportunistically from stats alerts' payloads.
+                self._poll_counters(session)
+        except Exception:
+            logger.exception("BT alert handling failed")
+
+    def _find_job_by_handle(self, handle) -> Optional[TorrentJob]:
+        for job in self._torrent_jobs.values():
+            if job.handle is handle:
+                return job
+        return None
+
+    def _on_torrent_finished(self, session, lt, handle) -> None:
+        job = self._find_job_by_handle(handle)
+        if job is None or job.active is None or job.state != TorrentJobState.FETCHING:
+            return
+        # Target file pieces complete: clear priorities, pause, flush cache.
+        try:
+            fs = handle.torrent_file().files()
+            for i in range(fs.num_files()):
+                handle.file_priority(i, 0)
+        except Exception:
+            pass
+        handle.pause()
+        job.state = TorrentJobState.FLUSHING
+        handle.flush_cache()
+
+    def _on_cache_flushed(self, session, lt, handle) -> None:
+        job = self._find_job_by_handle(handle)
+        if job is None or job.state != TorrentJobState.FLUSHING:
+            return
+        job.state = TorrentJobState.SAVING_RESUME
+        handle.save_resume_data()
+
+    def _on_resume_data(self, session, lt, handle, params) -> None:
+        job = self._find_job_by_handle(handle)
+        if job is None or job.state != TorrentJobState.SAVING_RESUME:
+            return
+        resume_bytes = bytes(lt.write_resume_data(params))
+        job.resume_bytes = resume_bytes
+        try:
+            os.makedirs(os.path.dirname(self.resume_path(job.infohash_v1)), exist_ok=True)
+            tmp = self.resume_path(job.infohash_v1) + f".tmp.{os.getpid()}"
+            with open(tmp, "wb") as f:
+                f.write(resume_bytes)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.resume_path(job.infohash_v1))
+        except OSError:
+            logger.warning("BT: persisting resume data failed")
+        # Remove the fetch handle completely WITHOUT deleting files; hashing
+        # starts only after the handle is gone.
+        job.state = TorrentJobState.REMOVING
+        session.remove_torrent(handle)
+        job.handle = None
+        self._finalize_child(job)
+
+    def _on_torrent_removed(self, handle) -> None:
+        job = self._find_job_by_handle(handle)
+        if job is not None and job.state == TorrentJobState.REMOVING:
+            job.handle = None
+
+    def _on_torrent_error(self, handle, message: str) -> None:
+        job = self._find_job_by_handle(handle)
+        if job is None:
+            return
+        logger.warning(f"BT torrent {job.infohash_v1} error: {message}")
+        child = job.active
+        job.error = message
+        if child is not None:
+            self._fail_child(job, child, message)
+
+    def _finalize_child(self, job: TorrentJob) -> None:
+        """Handle gone: verify the child's file on the I/O executor."""
+        child = job.active
+        if child is None:
+            return
+        job.state = TorrentJobState.VERIFYING
+        generation = child.generation
+
+        def work() -> Any:
+            rel_path = child.ctx.file_path
+            file_path = self._verified_file_on_disk(job.infohash_v1, rel_path)
+            block_size = int(getattr(self._config, "cache_block_size", 0) or 64 * 1024 * 1024)
+            manifest = bt_verify.build_manifest(
+                repo_type=child.ctx.repo_type,
+                repo_id=child.ctx.repo_id,
+                commit=child.ctx.commit,
+                file_path=child.ctx.file_path,
+                expected_sha256=child.ctx.expected_sha256,
+                infohash_v1=job.infohash_v1,
+                torrent_file_index=child.file_index,
+                validated_relative_path=rel_path,
+                file_path_on_disk=file_path,
+                file_size=child.ctx.file_size,
+                block_size=block_size,
+            )
+            return manifest
+
+        future = self._io_executor.submit(work)
+        future.add_done_callback(lambda f: self._on_child_verified(job, child, f, generation))
+
+    def _on_child_verified(self, job: TorrentJob, child: FetchChild, future, generation: int) -> None:
+        # Stale generation: discard (shutdown or settings flip happened).
+        if generation != self._generation:
+            return
+        try:
+            manifest = future.result()
+        except Exception as e:
+            self._loop.call_soon_threadsafe(self._fail_child_checked, job, child, str(e))
+            return
+        self._loop.call_soon_threadsafe(self._child_verified_ok, job, child, manifest)
+
+    def _fail_child_checked(self, job: TorrentJob, child: FetchChild, message: str) -> None:
+        # Runs on event loop; push deletion + negative cache back to engine thread.
+        if self._thread is not None:
+            self._cmd_queue.put(("sha_mismatch", job.infohash_v1, child, message))
+
+    def _child_verified_ok(self, job: TorrentJob, child: FetchChild, manifest: Dict[str, Any]) -> None:
+        if self._thread is None:
+            return
+        # Write manifest atomically and index it; verified serving resumes now
+        # that the fetch handle is gone.
+        path = self.verified_manifest_path(job.infohash_v1, child.ctx)
+        try:
+            with self._io_executor.submit(bt_verify.write_manifest_atomic, path, manifest).result(timeout=60):
+                pass
+        except Exception:
+            logger.exception("BT manifest write failed")
+            self._cmd_queue.put(("sha_mismatch", job.infohash_v1, child, "manifest write failed"))
+            return
+        child.manifest = manifest
+        with self._state_lock:
+            self._verified[child.ctx.dedup_key()] = {
+                "manifest_path": path,
+                "infohash_v1": job.infohash_v1,
+                "manifest": manifest,
+            }
+        self._cmd_queue.put(("child_done", job.infohash_v1, child))
+
+    def _handle_sha_mismatch(self, session, lt, job: TorrentJob, child: FetchChild, message: str) -> None:
+        """Crypto mismatch: delete offending data, permanent negative cache."""
+        logger.warning(f"BT SHA mismatch {child.ctx.file_path}: {message}")
+        try:
+            file_path = self._verified_file_on_disk(job.infohash_v1, child.ctx.file_path)
+            os.remove(file_path)
+        except OSError:
+            pass
+        try:
+            os.remove(self.verified_manifest_path(job.infohash_v1, child.ctx))
+        except OSError:
+            pass
+        with self._state_lock:
+            self._verified.pop(child.ctx.dedup_key(), None)
+        self._loop.call_soon_threadsafe(
+            asyncio.create_task,
+            self._negative_cache_exact(job.listing, child.ctx),
+        ) if self._loop else None
+        self._finish_child(job, child, ok=False)
+        # Remove torrent data if no other children remain.
+        if not job.children and job.active is None:
+            try:
+                import shutil
+
+                shutil.rmtree(self.torrents_dir(job.infohash_v1), ignore_errors=True)
+            except Exception:
+                pass
+            self._retire_job(session, lt, job)
+
+    def _finish_child(self, job: TorrentJob, child: FetchChild, ok: bool) -> None:
+        key = child.ctx.dedup_key()
+        with self._state_lock:
+            count = self._interest.get(key, 0) - 1
+            if count <= 0:
+                self._interest.pop(key, None)
+            else:
+                self._interest[key] = count
+        job.active = None
+        job.state = TorrentJobState.DONE if ok else TorrentJobState.FAILED
+        if job.children:
+            # FIFO: the next file child activates on the engine thread, where
+            # the libtorrent session lives.
+            job.state = TorrentJobState.ADDING
+            self._cmd_queue.put(("activate_next", job.infohash_v1))
+
+    def _cancel_child_by_key(self, session, lt, dedup_key: str, generation: int) -> None:
+        for job in self._torrent_jobs.values():
+            child = job.active
+            if child is not None and child.ctx.dedup_key() == dedup_key and child.generation == generation:
+                if job.handle is not None:
+                    session.remove_torrent(job.handle)
+                job.handle = None
+                self._finish_child(job, child, ok=False)
+                return
+            for queued in list(job.children):
+                if queued.ctx.dedup_key() == dedup_key:
+                    job.children.remove(queued)
+                    with self._state_lock:
+                        self._interest.pop(dedup_key, None)
+                    return
+
+    def _retire_job(self, session, lt, job: TorrentJob) -> None:
+        self._torrent_jobs.pop(job.infohash_v1, None)
+
+    def _poll_counters(self, session) -> None:
+        try:
+            stats = session.status()
+            self._uploaded_bytes = int(stats.total_payload_upload)
+            self._downloaded_bytes = int(stats.total_payload_download)
+        except Exception:
+            pass
+
+
+def _olah_version() -> str:
+    try:
+        from olah import __version__  # type: ignore
+    except Exception:
+        try:
+            from importlib.metadata import version
+
+            __version__ = version("olah")
+        except Exception:
+            __version__ = "0.0.0"
+    return str(__version__)

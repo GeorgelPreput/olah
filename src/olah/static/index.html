@@ -679,6 +679,29 @@ hf download --repo-type dataset Salesforce/wikitext --local-dir wikitext --no-fo
                     </div>
                 </div>
             </div>
+
+            <div class="panel">
+                <div class="panel-body">
+                    <h2 class="section-title">BitTorrent</h2>
+                    <p class="section-copy">
+                        Optional swarm source (olah[bt]). When enabled, Olah fetches eligible files from the
+                        PirateFace/OpenFace swarms in the background and serves verified blocks from that local
+                        copy. The first fetch still comes from Hugging Face; BitTorrent acts as a verified
+                        secondary source and survives cache eviction.
+                    </p>
+                    <div style="display: grid; gap: 12px; max-width: 520px;">
+                        <label style="display: flex; align-items: center; gap: 10px;">
+                            <input type="checkbox" id="bt-use-toggle">
+                            <strong>Use BitTorrent</strong>
+                        </label>
+                        <div class="hint" id="bt-status" style="margin: 0;"></div>
+                        <div>
+                            <button type="button" class="toggle-button" id="bt-save" disabled>Save</button>
+                            <span id="bt-note" style="margin-left: 10px; color: var(--muted, #5d695f);"></span>
+                        </div>
+                    </div>
+                </div>
+            </div>
         </div>
     </div>
     <script>
@@ -818,6 +841,77 @@ hf download --repo-type dataset Salesforce/wikitext --local-dir wikitext --no-fo
 
             setTheme(getPreferredTheme());
             setLanguage(getPreferredLanguage());
+        })();
+    </script>
+    <script>
+        (function () {
+            var useToggle = document.getElementById("bt-use-toggle");
+            var saveButton = document.getElementById("bt-save");
+            var statusEl = document.getElementById("bt-status");
+            var noteEl = document.getElementById("bt-note");
+
+            function render(data) {
+                var stored = data.stored || {};
+                var eff = data.effective || {};
+                var status = data.status || {};
+                var overrides = data.env_overrides || {};
+                useToggle.checked = !!stored.use_bt;
+                var reasons = {
+                    libtorrent_missing: "libtorrent not installed (pip install 'olah[bt]')",
+                    multi_worker: "multi-worker mode (BitTorrent is single-process only)",
+                    owner_lock: "another Olah instance owns this bt-data dir",
+                    offline: "offline mode",
+                    worker_grace: "waiting for worker startup grace",
+                    unconfigured: "not configured",
+                    shutdown: "shutting down"
+                };
+                var state = data.available
+                    ? "Available" + (eff.use_bt ? " and enabled" : " (currently disabled)")
+                    : "Unavailable: " + (reasons[data.unavailable_reason] || data.unavailable_reason || "unknown");
+                var notes = [];
+                if (overrides.USE_BT) notes.push("use_bt is locked by the USE_BT environment variable");
+                if (overrides.BT_SEED_RATIO) notes.push("seed ratio is locked by the BT_SEED_RATIO environment variable");
+                if (!data.writable) notes.push("settings are read-only (bt-settings-writable=false)");
+                statusEl.textContent = state + " · active torrents: " + (status.torrents_active || 0) +
+                    " · uploaded: " + (status.uploaded_bytes || 0) + " B · downloaded: " + (status.downloaded_bytes || 0) + " B" +
+                    (notes.length ? " · " + notes.join("; ") : "");
+                var locked = !data.writable || !!overrides.USE_BT;
+                useToggle.disabled = locked;
+                saveButton.disabled = locked;
+                noteEl.textContent = "";
+            }
+
+            function refresh() {
+                fetch("/api/settings/bt")
+                    .then(function (r) { return r.json(); })
+                    .then(render)
+                    .catch(function () {
+                        statusEl.textContent = "BitTorrent settings unavailable.";
+                        useToggle.disabled = true;
+                        saveButton.disabled = true;
+                    });
+            }
+
+            saveButton.addEventListener("click", function () {
+                saveButton.disabled = true;
+                fetch("/api/settings/bt", {
+                    method: "POST",
+                    headers: { "content-type": "application/json" },
+                    body: JSON.stringify({ use_bt: useToggle.checked })
+                })
+                    .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
+                    .then(function (res) {
+                        if (!res.ok) noteEl.textContent = (res.d && res.d.error) || "Save failed.";
+                        render(res.d);
+                        saveButton.disabled = false;
+                    })
+                    .catch(function () {
+                        saveButton.disabled = false;
+                        noteEl.textContent = "Save failed.";
+                    });
+            });
+
+            refresh();
         })();
     </script>
 </body>

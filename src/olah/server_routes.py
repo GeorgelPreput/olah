@@ -21,9 +21,11 @@ from olah.server_file_routes import (
     lfs_proxy_common,
     router as file_router,
 )
+from olah.bt.routes import router as bt_router
 
 
 router = APIRouter()
 router.include_router(api_router)
 router.include_router(file_router)
+router.include_router(bt_router)
 
