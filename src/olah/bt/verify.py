@@ -93,6 +93,22 @@ def is_pad_entry(path: str, flags: int) -> bool:
     return False
 
 
+def hf_relative_path(torrent_path: str, root_name: str) -> str:
+    """HF-relative path for one torrent entry.
+
+    libtorrent's ``fs.file_path(i)`` is the DISK-relative path under
+    save_path: ``<info.name>/<file>`` for multi-file torrents, the bare file
+    name for single-file torrents. The Olah cache is keyed by HF-relative
+    paths (``ctx.file_path``), so strip the torrent's root dir name when the
+    entry lives under it; a single-file entry (path == info.name) is already
+    HF-relative and is returned unchanged.
+    """
+    prefix = root_name + "/"
+    if torrent_path.startswith(prefix):
+        return torrent_path[len(prefix):]
+    return torrent_path
+
+
 def validate_torrent_entries(entries: List[Tuple[str, int, int]], save_path: str) -> List[str]:
     """Validate every torrent file entry; return validated relative paths.
 

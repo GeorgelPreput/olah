@@ -64,6 +64,11 @@ class FetchChild:
         self.torrent_bytes = torrent_bytes
         self.generation = generation
         self.file_index = -1
+        # Full torrent-relative path of the target file as libtorrent writes
+        # it under save_path: "<info.name>/<file>" for multi-file torrents,
+        # the bare file name for single-file ones. None until the target is
+        # matched in _prepare_torrent.
+        self.torrent_rel_path: Optional[str] = None
         self.resume_bytes: Optional[bytes] = None
         self.manifest: Optional[Dict[str, Any]] = None
         self.waiters: List[asyncio.Future] = []
@@ -489,9 +494,9 @@ class BtManager:
             return
         if prepared is None:
             return
-        infohash_v1, file_index = prepared
+        infohash_v1, file_index, target_full_rel = prepared
         future: asyncio.Future = self._loop.create_future()
-        self._cmd_queue.put(("enqueue", generation, infohash_v1, listing, torrent_bytes, ctx, file_index, future))
+        self._cmd_queue.put(("enqueue", generation, infohash_v1, listing, torrent_bytes, ctx, file_index, target_full_rel, future))
         try:
             await future
         except asyncio.CancelledError:
@@ -508,11 +513,15 @@ class BtManager:
             ttl=float(self._config.bt_negative_ttl),
         )
 
-    def _prepare_torrent(self, listing: TorrentListing, torrent_bytes: bytes, ctx: BtFileContext) -> Optional[Tuple[str, int]]:
+    def _prepare_torrent(self, listing: TorrentListing, torrent_bytes: bytes, ctx: Optional[BtFileContext]) -> Optional[Tuple[str, int, Optional[str]]]:
         """Parse + validate torrent bytes before libtorrent ever adds them.
 
-        Returns (infohash_v1, target_file_index) or None to skip silently.
-        Raises on hard rejection (negative-cache the exact tuple).
+        Returns (infohash_v1, target_file_index, target_torrent_rel_path) or
+        None to skip silently. The third element is the DISK-relative path
+        libtorrent writes under save_path ("<info.name>/<file>" for multi-file
+        torrents, the bare file name for single-file ones); None when ctx is
+        None (seeding scan: no single target). Raises on hard rejection
+        (negative-cache the exact tuple).
         """
         import libtorrent as lt
 
@@ -531,14 +540,21 @@ class BtManager:
             entries.append((fs.file_path(i), fs.file_size(i), flags))
         save_path = self.torrents_dir(sha.lower())
         validated = bt_verify.validate_torrent_entries(entries, save_path)
-        # Confirm the target file inside the torrent: path + size (+ sha when
-        # the listing provides one for it).
         target_index = -1
+        target_full_rel: Optional[str] = None
+        if ctx is None:
+            # Seeding scan: no single target file; validation of every path
+            # (above) is the gate.
+            return sha.lower(), -1, None
+        # Confirm the target file inside the torrent: path + size (+ sha when
+        # the listing provides one for it). Entries are disk-relative (root
+        # name prefixed for multi-file torrents); match HF-relative.
+        root_name = str(ti.name())
         for i, (rel_path, _size, flags) in enumerate(entries):
             if bt_verify.is_pad_entry(rel_path, flags):
                 continue
             v = validated.pop(0)
-            if v != ctx.file_path:
+            if bt_verify.hf_relative_path(v, root_name) != ctx.file_path:
                 continue
             if fs.file_size(i) != ctx.file_size:
                 raise ValueError(
@@ -548,10 +564,11 @@ class BtManager:
                 if f.path == ctx.file_path and f.sha256 and f.sha256.lower() != ctx.expected_sha256:
                     raise ValueError(f"listing sha mismatch for {ctx.file_path}")
             target_index = i
+            target_full_rel = v
             break
         if target_index < 0:
             raise ValueError(f"target file {ctx.file_path} not in torrent")
-        return sha.lower(), target_index
+        return sha.lower(), target_index, target_full_rel
 
     # -------------------------------------------------- request-path API
 
@@ -733,12 +750,12 @@ class BtManager:
             self._resolve_future(cmd[2], None)
             return False
         if kind == "enqueue":
-            _, generation, infohash, listing, torrent_bytes, ctx, file_index, future = cmd
+            _, generation, infohash, listing, torrent_bytes, ctx, file_index, target_full_rel, future = cmd
             if generation != self._generation:
                 self._resolve_future(future, None)
                 return True
             try:
-                self._start_child(session, lt, infohash, listing, torrent_bytes, ctx, file_index, generation)
+                self._start_child(session, lt, infohash, listing, torrent_bytes, ctx, file_index, target_full_rel, generation)
                 self._resolve_future(future, None)
             except Exception as e:
                 logger.exception("BT failed to start child")
@@ -795,7 +812,7 @@ class BtManager:
 
     # ------------------------------------------------------- child engine
 
-    def _start_child(self, session, lt, infohash: str, listing: TorrentListing, torrent_bytes: bytes, ctx: BtFileContext, file_index: int, generation: int) -> None:
+    def _start_child(self, session, lt, infohash: str, listing: TorrentListing, torrent_bytes: bytes, ctx: BtFileContext, file_index: int, target_full_rel: Optional[str], generation: int) -> None:
         job = self._torrent_jobs.get(infohash)
         if job is None:
             job = TorrentJob(infohash, listing, torrent_bytes)
@@ -803,6 +820,7 @@ class BtManager:
             self._torrent_jobs[infohash] = job
         child = FetchChild(ctx, listing, torrent_bytes, generation)
         child.file_index = file_index
+        child.torrent_rel_path = target_full_rel
         job.children.append(child)
         self._interest[ctx.dedup_key()] = self._interest.get(ctx.dedup_key(), 0) + 1
         if job.active is None:
@@ -930,6 +948,31 @@ class BtManager:
         if child is not None:
             self._fail_child(job, child, message)
 
+    def _hash_child_file(self, job: TorrentJob, child: FetchChild) -> Dict[str, Any]:
+        """Hash the downloaded file from the exact disk path libtorrent wrote.
+
+        ``child.torrent_rel_path`` is the DISK-relative path under the torrent
+        dir ("<info.name>/<file>" for multi-file torrents, bare file name for
+        single-file ones); ctx.file_path is only the HF-relative name and must
+        never be used for disk lookups.
+        """
+        rel_disk = child.torrent_rel_path or child.ctx.file_path
+        file_path = self._verified_file_on_disk(job.infohash_v1, rel_disk)
+        block_size = int(getattr(self._config, "cache_block_size", 0) or 64 * 1024 * 1024)
+        return bt_verify.build_manifest(
+            repo_type=child.ctx.repo_type,
+            repo_id=child.ctx.repo_id,
+            commit=child.ctx.commit,
+            file_path=child.ctx.file_path,
+            expected_sha256=child.ctx.expected_sha256,
+            infohash_v1=job.infohash_v1,
+            torrent_file_index=child.file_index,
+            validated_relative_path=rel_disk,
+            file_path_on_disk=file_path,
+            file_size=child.ctx.file_size,
+            block_size=block_size,
+        )
+
     def _finalize_child(self, job: TorrentJob) -> None:
         """Handle gone: verify the child's file on the I/O executor."""
         child = job.active
@@ -938,26 +981,7 @@ class BtManager:
         job.state = TorrentJobState.VERIFYING
         generation = child.generation
 
-        def work() -> Any:
-            rel_path = child.ctx.file_path
-            file_path = self._verified_file_on_disk(job.infohash_v1, rel_path)
-            block_size = int(getattr(self._config, "cache_block_size", 0) or 64 * 1024 * 1024)
-            manifest = bt_verify.build_manifest(
-                repo_type=child.ctx.repo_type,
-                repo_id=child.ctx.repo_id,
-                commit=child.ctx.commit,
-                file_path=child.ctx.file_path,
-                expected_sha256=child.ctx.expected_sha256,
-                infohash_v1=job.infohash_v1,
-                torrent_file_index=child.file_index,
-                validated_relative_path=rel_path,
-                file_path_on_disk=file_path,
-                file_size=child.ctx.file_size,
-                block_size=block_size,
-            )
-            return manifest
-
-        future = self._io_executor.submit(work)
+        future = self._io_executor.submit(self._hash_child_file, job, child)
         future.add_done_callback(lambda f: self._on_child_verified(job, child, f, generation))
 
     def _on_child_verified(self, job: TorrentJob, child: FetchChild, future, generation: int) -> None:
@@ -1002,7 +1026,9 @@ class BtManager:
         """Crypto mismatch: delete offending data, permanent negative cache."""
         logger.warning(f"BT SHA mismatch {child.ctx.file_path}: {message}")
         try:
-            file_path = self._verified_file_on_disk(job.infohash_v1, child.ctx.file_path)
+            file_path = self._verified_file_on_disk(
+                job.infohash_v1, child.torrent_rel_path or child.ctx.file_path
+            )
             os.remove(file_path)
         except OSError:
             pass

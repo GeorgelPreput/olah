@@ -14,6 +14,7 @@ stale-generation discard, and status payload shapes.
 """
 
 import asyncio
+import hashlib
 import os
 import sys
 from pathlib import Path
@@ -277,7 +278,7 @@ def test_enqueue_command_generation_mismatch_discards(tmp_path):
         future = manager._loop.create_future()
         listing = make_listing()
         ctx = make_ctx()
-        cmd = ("enqueue", 999, "1" * 40, listing, b"t", ctx, 0, future)
+        cmd = ("enqueue", 999, "1" * 40, listing, b"t", ctx, 0, None, future)
         # Stale generation: future resolves None, no child started.
         started = []
         manager._start_child = lambda *a, **k: started.append(a)
@@ -296,7 +297,7 @@ def test_enqueue_command_active_child_starts(tmp_path):
         future = manager._loop.create_future()
         listing = make_listing()
         ctx = make_ctx()
-        cmd = ("enqueue", 0, "1" * 40, listing, b"t", ctx, 0, future)
+        cmd = ("enqueue", 0, "1" * 40, listing, b"t", ctx, 0, "org--repo@abc/model.safetensors", future)
         started = []
         manager._start_child = lambda *a, **k: started.append(a)
         manager._handle_command(None, None, cmd)
@@ -334,3 +335,108 @@ def test_negative_cache_exact_key(tmp_path):
         assert await manager._exact_negative.get(key) is True
 
     asyncio.run(run())
+
+
+# ---------------------------------------------------------------------------
+# Torrent path conventions (P0-2: fs.file_path is root-name-prefixed for
+# multi-file torrents; HF-relative paths strip the root dir)
+# ---------------------------------------------------------------------------
+
+ROOT_NAME = "org--repo@abc123def4"  # PirateFace/OpenFace multi-file layout
+
+
+class _FakeFileStorage:
+    def __init__(self, files):
+        # list of (path, size, flags) in torrent file-index order
+        self._files = files
+
+    def num_files(self):
+        return len(self._files)
+
+    def file_path(self, i):
+        return self._files[i][0]
+
+    def file_size(self, i):
+        return self._files[i][1]
+
+    def file_flags(self, i):
+        return self._files[i][2]
+
+
+class _FakeTorrentInfo:
+    def __init__(self, name, files):
+        self._name = name
+        self._fs = _FakeFileStorage(files)
+
+    def info_hash(self):
+        return "1" * 40
+
+    def files(self):
+        return self._fs
+
+    def name(self):
+        return self._name
+
+
+def _fake_torrent_info(monkeypatch, name, files):
+    lt = pytest.importorskip("libtorrent")
+    monkeypatch.setattr(lt, "torrent_info", lambda data: _FakeTorrentInfo(name, files))
+
+
+def test_prepare_torrent_matches_target_under_root_dir(tmp_path, monkeypatch):
+    # Multi-file torrent: file_path(i) is "<info.name>/<file>"; pads skipped.
+    _fake_torrent_info(
+        monkeypatch,
+        ROOT_NAME,
+        [
+            (".pad/0-524288", 524288, 1),
+            (ROOT_NAME + "/model.safetensors", 100, 0),
+        ],
+    )
+    manager = make_manager(tmp_path)
+    listing = make_listing()
+    ctx = make_ctx()
+
+    result = manager._prepare_torrent(listing, b"t", ctx)
+
+    assert result == ("1" * 40, 1, ROOT_NAME + "/model.safetensors")
+
+
+def test_prepare_torrent_single_file_no_strip(tmp_path, monkeypatch):
+    # Single-file torrent: file_path(i) == info.name is already HF-relative.
+    _fake_torrent_info(monkeypatch, "model.safetensors", [("model.safetensors", 100, 0)])
+    manager = make_manager(tmp_path)
+
+    result = manager._prepare_torrent(make_listing(), b"t", make_ctx())
+
+    assert result == ("1" * 40, 0, "model.safetensors")
+
+
+def test_hash_child_file_uses_torrent_root_disk_path(tmp_path):
+    manager = make_manager(tmp_path)
+    infohash = "1" * 40
+    payload = b"real-payload"
+    sha = hashlib.sha256(payload).hexdigest()
+    # libtorrent writes under the torrent root dir; a stale file at the bare
+    # HF-relative path must NOT be the one hashed.
+    real = Path(manager.torrents_dir(infohash)) / ROOT_NAME / "model.safetensors"
+    real.parent.mkdir(parents=True)
+    real.write_bytes(payload)
+    decoy = Path(manager.torrents_dir(infohash)) / "model.safetensors"
+    decoy.write_bytes(b"decoy")
+
+    job = TorrentJob(infohash, make_listing(infohash), b"t")
+    ctx = BtFileContext(
+        repo_type="models", org="org", repo="repo", commit=COMMIT,
+        file_path="model.safetensors", file_size=len(payload), expected_sha256=sha,
+    )
+    child = FetchChild(ctx, job.listing, b"t", generation=0)
+    child.file_index = 1
+    child.torrent_rel_path = ROOT_NAME + "/model.safetensors"
+
+    manifest = manager._hash_child_file(job, child)
+
+    assert manifest["validated_relative_path"] == ROOT_NAME + "/model.safetensors"
+    assert manifest["file_path"] == "model.safetensors"
+    assert manifest["whole_sha256"] == sha
+    assert manifest["file_size"] == len(payload)
