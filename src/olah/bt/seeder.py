@@ -10,6 +10,10 @@
 Complete-torrent-only rule (v1): a listing qualifies only if EVERY non-pad
 file is present and complete — either in the Olah block cache (HF-origin) or
 as a verified BT copy (swarm-origin). Partial torrents are never seeded.
+Pre-existing files are only trusted when verified (P1-B): a fresh verified
+manifest for the exact infohash/path, or an exact-size + SHA-256 match
+against a trusted digest; otherwise the torrent is skipped and the
+pre-existing data is preserved untouched.
 
 Materialization streams the real cache bytes (final-block padding trimmed)
 through SHA-256 into the BT dir, so a seeded torrent always matches the
@@ -419,9 +423,26 @@ class Seeder:
                 if not pre_existed:
                     created.append(final_path)
             else:
-                # Must already exist as a verified swarm-origin copy.
+                # P1-B: bare existence is not trust — the engine keeps partial
+                # files on disk after stalled/failed/cancelled fetches, so a
+                # file that merely exists may be a corrupt partial. Require a
+                # fresh verified manifest for this exact path, or an explicit
+                # exact-size + streaming SHA-256 check against a trusted
+                # digest; otherwise skip the torrent (data preserved).
                 file_path = os.path.join(save_path, *rel_path.split("/"))
-                if not await self._run_io(_stat_sync, file_path, None):
+                hf_rel = bt_verify.hf_relative_path(rel_path, root_name)
+                listing_sha = next(
+                    (tf.sha256 or "" for tf in listing.files if tf.path == hf_rel),
+                    "",
+                )
+                if not await self._run_io(
+                    self._preexisting_verified_sync,
+                    infohash_v1,
+                    rel_path,
+                    file_path,
+                    size,
+                    listing_sha,
+                ):
                     ok = False
                     break
         if not ok:
@@ -554,6 +575,45 @@ class Seeder:
             return False
         os.replace(tmp_path, final_path)
         return True
+
+    def _preexisting_verified_sync(
+        self, infohash_v1: str, rel_path: str, file_path: str, size: int, listing_sha: str
+    ) -> bool:
+        """P1-B: a pre-existing (non-cache) file is trusted only when verified.
+
+        Either a fresh verified manifest for this exact infohash/path
+        (stat-checked), or an explicit exact-size + streaming SHA-256 match
+        against a trusted digest (the listing's file sha256, else the
+        manifest's recorded one). Zero-byte files are verified too (sha256 of
+        b""). Never deletes anything: a failed check just skips the torrent.
+        """
+        manifest = bt_verify.load_manifest(
+            os.path.join(
+                bt_verify.manifest_dir(self._manager.bt_data_path, infohash_v1),
+                bt_verify.safe_file_key(rel_path),
+            )
+        )
+        manifest_sha = _trusted_sha256(manifest.get("expected_sha256")) if manifest else ""
+        if (
+            manifest is not None
+            and manifest.get("file_size") == size
+            and manifest_sha
+            and bt_verify.manifest_stat_ok(manifest, file_path)
+        ):
+            return True
+        expected = _trusted_sha256(listing_sha) or manifest_sha
+        if not expected:
+            return False
+        try:
+            if os.stat(file_path).st_size != size:
+                return False
+        except OSError:
+            return False
+        try:
+            return _file_sha256_matches(file_path, expected)
+        except OSError:
+            logger.exception(f"BT seeding: hashing pre-existing {rel_path} failed")
+            return False
 
     # ------------------------------------------------------- budget/cleanup
 

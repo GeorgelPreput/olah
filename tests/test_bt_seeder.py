@@ -449,6 +449,167 @@ async def test_maybe_seed_single_file_adds_seed_and_state(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# P1-B: pre-existing (non-cache) files are trusted only when verified
+# ---------------------------------------------------------------------------
+
+def _swarm_torrent(manager, infohash, entries, root):
+    """Seeder with a parsed torrent whose files are NOT in the Olah cache."""
+    manager.prepared = (infohash, -1, None)
+    seeder = _seeder(manager)
+    seeder._torrent_paths = lambda engine, tb: (
+        entries, manager.torrents_dir(infohash), root,
+    )
+    return seeder
+
+
+def _write_preexisting(manager, infohash, rel, data):
+    path = Path(manager.torrents_dir(infohash)) / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return path
+
+
+@pytest.mark.asyncio
+async def test_preexisting_file_correct_size_and_sha_accepted(tmp_path):
+    """A pre-existing file with exact size + matching trusted SHA is seeded."""
+    payload = b"hello world payload"
+    manager = FakeManager(tmp_path)
+    seeder = _swarm_torrent(manager, "1" * 40, [("model.bin", len(payload), 0)], "model.bin")
+    _write_preexisting(manager, "1" * 40, "model.bin", payload)
+    seeded = await seeder._maybe_seed(make_listing(), b"t", [], seed_ratio=1)
+    assert seeded is True
+    assert manager.seeded == ["1" * 40]
+    assert seeder._state["1" * 40]["origin"] == "swarm"
+
+
+@pytest.mark.asyncio
+async def test_preexisting_partial_file_rejected_and_preserved(tmp_path):
+    """A partial file from a timed-out fetch has the wrong size: no seed
+    handle, and the pre-existing file is preserved untouched."""
+    payload = b"hello world payload"
+    manager = FakeManager(tmp_path)
+    seeder = _swarm_torrent(manager, "1" * 40, [("model.bin", len(payload), 0)], "model.bin")
+    partial = _write_preexisting(manager, "1" * 40, "model.bin", payload[:7])
+    seeded = await seeder._maybe_seed(make_listing(), b"t", [], seed_ratio=1)
+    assert seeded is False
+    assert manager.seeded == []  # no seed handle, seed_mode never used
+    assert partial.read_bytes() == payload[:7]
+
+
+@pytest.mark.asyncio
+async def test_preexisting_same_size_corrupt_rejected(tmp_path):
+    """Same size but wrong bytes (SHA mismatch): rejected, file preserved."""
+    payload = b"hello world payload"
+    manager = FakeManager(tmp_path)
+    seeder = _swarm_torrent(manager, "1" * 40, [("model.bin", len(payload), 0)], "model.bin")
+    corrupt = _write_preexisting(manager, "1" * 40, "model.bin", b"x" * len(payload))
+    seeded = await seeder._maybe_seed(make_listing(), b"t", [], seed_ratio=1)
+    assert seeded is False
+    assert manager.seeded == []
+    assert corrupt.read_bytes() == b"x" * len(payload)
+
+
+@pytest.mark.asyncio
+async def test_preexisting_no_trusted_digest_rejected(tmp_path):
+    """No trusted expected SHA anywhere (listing sha256=None, no manifest):
+    the file is never trusted, even with the correct size."""
+    payload = b"hello world payload"
+    manager = FakeManager(tmp_path)
+    seeder = _swarm_torrent(manager, "1" * 40, [("model.bin", len(payload), 0)], "model.bin")
+    file_path = _write_preexisting(manager, "1" * 40, "model.bin", payload)
+    listing = make_listing(files=[TorrentFile(path="model.bin", size=len(payload), sha256=None)])
+    seeded = await seeder._maybe_seed(listing, b"t", [], seed_ratio=1)
+    assert seeded is False
+    assert manager.seeded == []
+    assert file_path.read_bytes() == payload
+
+
+@pytest.mark.asyncio
+async def test_preexisting_zero_byte_verified(tmp_path):
+    """Zero-byte pre-existing file: accepted with the empty sha, rejected
+    against a non-empty expected digest."""
+    empty_sha = hashlib.sha256(b"").hexdigest()
+    manager = FakeManager(tmp_path)
+    seeder = _swarm_torrent(manager, "2" * 40, [("empty.bin", 0, 0)], "empty.bin")
+    _write_preexisting(manager, "2" * 40, "empty.bin", b"")
+    listing = make_listing(infohash="2" * 40, files=[TorrentFile(path="empty.bin", size=0, sha256=empty_sha)])
+    assert await seeder._maybe_seed(listing, b"t", [], seed_ratio=1) is True
+    assert manager.seeded == ["2" * 40]
+
+    # Wrong expected digest: same empty file must be rejected.
+    manager2 = FakeManager(tmp_path)
+    seeder2 = _swarm_torrent(manager2, "3" * 40, [("empty.bin", 0, 0)], "empty.bin")
+    _write_preexisting(manager2, "3" * 40, "empty.bin", b"")
+    bad = make_listing(infohash="3" * 40, files=[TorrentFile(path="empty.bin", size=0, sha256=SHA)])
+    assert await seeder2._maybe_seed(bad, b"t", [], seed_ratio=1) is False
+    assert manager2.seeded == []
+
+
+@pytest.mark.asyncio
+async def test_preexisting_fresh_manifest_accepted_without_listing_sha(tmp_path):
+    """A fresh verified manifest for the exact infohash/path is trusted even
+    when the listing carries no sha256."""
+    from olah.bt import verify as bt_verify
+
+    payload = b"hello world payload"
+    manager = FakeManager(tmp_path)
+    seeder = _swarm_torrent(manager, "1" * 40, [("model.bin", len(payload), 0)], "model.bin")
+    file_path = _write_preexisting(manager, "1" * 40, "model.bin", payload)
+    st = os.stat(file_path)
+    manifest_path = os.path.join(
+        bt_verify.manifest_dir(manager.bt_data_path, "1" * 40),
+        bt_verify.safe_file_key("model.bin"),
+    )
+    bt_verify.write_manifest_atomic(manifest_path, {
+        "version": bt_verify.MANIFEST_VERSION,
+        "expected_sha256": SHA,
+        "file_size": len(payload),
+        "file_mtime_ns": st.st_mtime_ns,
+        "file_inode": st.st_ino,
+        "validated_relative_path": "model.bin",
+        "block_digests": [],
+    })
+    listing = make_listing(files=[TorrentFile(path="model.bin", size=len(payload), sha256=None)])
+    seeded = await seeder._maybe_seed(listing, b"t", [], seed_ratio=1)
+    assert seeded is True
+    assert manager.seeded == ["1" * 40]
+
+
+@pytest.mark.asyncio
+async def test_preexisting_stale_manifest_rehash_rejects_corrupt(tmp_path):
+    """A manifest exists but the file changed since (stat mismatch): the
+    fallback re-hash against the manifest digest must reject corrupt bytes."""
+    from olah.bt import verify as bt_verify
+
+    payload = b"hello world payload"
+    manager = FakeManager(tmp_path)
+    seeder = _swarm_torrent(manager, "1" * 40, [("model.bin", len(payload), 0)], "model.bin")
+    file_path = _write_preexisting(manager, "1" * 40, "model.bin", payload)
+    st = os.stat(file_path)
+    manifest_path = os.path.join(
+        bt_verify.manifest_dir(manager.bt_data_path, "1" * 40),
+        bt_verify.safe_file_key("model.bin"),
+    )
+    bt_verify.write_manifest_atomic(manifest_path, {
+        "version": bt_verify.MANIFEST_VERSION,
+        "expected_sha256": SHA,
+        "file_size": len(payload),
+        "file_mtime_ns": st.st_mtime_ns,
+        "file_inode": st.st_ino,
+        "validated_relative_path": "model.bin",
+        "block_digests": [],
+    })
+    # The file is replaced after verification: the manifest's stat identity no
+    # longer matches, so the fallback re-hash must reject the corrupt bytes.
+    file_path.write_bytes(b"x" * len(payload))
+    listing = make_listing(files=[TorrentFile(path="model.bin", size=len(payload), sha256=None)])
+    seeded = await seeder._maybe_seed(listing, b"t", [], seed_ratio=1)
+    assert seeded is False
+    assert manager.seeded == []
+    assert file_path.read_bytes() == b"x" * len(payload)
+
+
+# ---------------------------------------------------------------------------
 # P1-2: failure paths must never delete live/shared BT data
 # ---------------------------------------------------------------------------
 
