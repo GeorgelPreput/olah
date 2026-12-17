@@ -732,6 +732,20 @@ class BtManager:
         with self._state_lock:
             return ctx.dedup_key() in self._interest
 
+    def infohash_has_live_state(self, infohash: str) -> bool:
+        """True when fetch or verified state exists for the infohash.
+
+        Data-safety guard (P2-3): torrent data shared with a live fetch job
+        or a verified sibling manifest must never be torn down because one
+        child failed. Engine-thread dicts are read under _state_lock, same
+        as status()/get_verified().
+        """
+        with self._state_lock:
+            job = self._torrent_jobs.get(infohash)
+            if job is not None and (job.handle is not None or job.children or job.active is not None):
+                return True
+            return any(v.get("infohash_v1") == infohash for v in self._verified.values())
+
     # ------------------------------------------------------------- status
 
     def status(self) -> Dict[str, Any]:
@@ -1352,8 +1366,10 @@ class BtManager:
             self._negative_cache_exact(job.listing, child.ctx),
         ) if self._loop else None
         self._finish_child(job, child, ok=False)
-        # Remove torrent data if no other children remain.
-        if not job.children and job.active is None:
+        # Prune the offending file's now-empty dirs; remove the whole torrent
+        # data dir only when no verified sibling or fetch state remains (P2-3).
+        self._prune_empty_dirs(job.infohash_v1, child.torrent_rel_path or child.ctx.file_path)
+        if not self.infohash_has_live_state(job.infohash_v1):
             try:
                 import shutil
 
@@ -1361,6 +1377,17 @@ class BtManager:
             except Exception:
                 pass
             self._retire_job(session, lt, job)
+
+    def _prune_empty_dirs(self, infohash: str, rel_path: str) -> None:
+        """Remove dirs left empty by a deleted file, deepest first (P2-3)."""
+        base = os.path.realpath(self.torrents_dir(infohash))
+        d = os.path.dirname(os.path.join(base, *rel_path.split("/")))
+        while d.startswith(base + os.sep):
+            try:
+                os.rmdir(d)
+            except OSError:
+                break
+            d = os.path.dirname(d)
 
     def _finish_child(self, job: TorrentJob, child: FetchChild, ok: bool) -> None:
         key = child.ctx.dedup_key()

@@ -559,6 +559,85 @@ def test_sha_mismatch_child_retires_empty_job(tmp_path):
     assert manager.status()["torrents_active"] == 0
 
 
+def _verified_entry(manager, infohash, ctx):
+    """A verified manifest on disk plus the matching _verified entry."""
+    path = manager.verified_manifest_path(infohash, ctx)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write("{}")
+    return {"manifest_path": path, "infohash_v1": infohash, "manifest": {}}
+
+
+def test_sha_mismatch_keeps_verified_sibling(tmp_path):
+    """P2-3: one bad file must not delete a verified sibling's data."""
+    manager = make_manager(tmp_path)
+    ih = "5" * 40
+    job = TorrentJob(ih, make_listing(ih), b"")
+    bad = FetchChild(make_ctx("a.bin"), job.listing, b"", generation=0)
+    good = FetchChild(make_ctx("b.bin"), job.listing, b"", generation=0)
+    job.active = bad
+    manager._torrent_jobs[ih] = job
+    manager._interest[bad.ctx.dedup_key()] = 1
+    data_dir = manager.torrents_dir(ih)
+    os.makedirs(data_dir, exist_ok=True)
+    open(os.path.join(data_dir, "a.bin"), "w").close()
+    open(os.path.join(data_dir, "b.bin"), "w").close()
+    manager._verified[good.ctx.dedup_key()] = _verified_entry(manager, ih, good.ctx)
+
+    manager._handle_sha_mismatch(_RemoveSession(), None, job, bad, "sha mismatch")
+
+    # Offending file + its manifest are gone; sibling file, manifest and
+    # verified entry survive.
+    assert not os.path.exists(os.path.join(data_dir, "a.bin"))
+    assert not os.path.exists(manager.verified_manifest_path(ih, bad.ctx))
+    assert os.path.exists(os.path.join(data_dir, "b.bin"))
+    assert os.path.exists(manager.verified_manifest_path(ih, good.ctx))
+    assert manager._verified[good.ctx.dedup_key()]["infohash_v1"] == ih
+    assert bad.ctx.dedup_key() not in manager._interest
+
+
+def test_sha_mismatch_prunes_only_empty_dirs(tmp_path):
+    """P2-3: the failed file's empty dirs go; sibling data stays."""
+    manager = make_manager(tmp_path)
+    ih = "5" * 40
+    job = TorrentJob(ih, make_listing(ih), b"")
+    bad = FetchChild(make_ctx("sub/dir/a.bin"), job.listing, b"", generation=0)
+    good = FetchChild(make_ctx("b.bin"), job.listing, b"", generation=0)
+    job.active = bad
+    manager._torrent_jobs[ih] = job
+    manager._interest[bad.ctx.dedup_key()] = 1
+    data_dir = manager.torrents_dir(ih)
+    os.makedirs(os.path.join(data_dir, "sub", "dir"), exist_ok=True)
+    open(os.path.join(data_dir, "sub", "dir", "a.bin"), "w").close()
+    open(os.path.join(data_dir, "b.bin"), "w").close()
+    manager._verified[good.ctx.dedup_key()] = _verified_entry(manager, ih, good.ctx)
+
+    manager._handle_sha_mismatch(_RemoveSession(), None, job, bad, "sha mismatch")
+
+    assert not os.path.exists(os.path.join(data_dir, "sub"))
+    assert os.path.exists(os.path.join(data_dir, "b.bin"))
+    assert os.path.exists(data_dir)
+
+
+def test_sha_mismatch_cleans_dir_without_live_state(tmp_path):
+    """P2-3: with no verified siblings, whole-dir cleanup still happens."""
+    manager = make_manager(tmp_path)
+    ih = "5" * 40
+    job = TorrentJob(ih, make_listing(ih), b"")
+    child = FetchChild(make_ctx("a.bin"), job.listing, b"", generation=0)
+    job.active = child
+    manager._torrent_jobs[ih] = job
+    manager._interest[child.ctx.dedup_key()] = 1
+    data_dir = manager.torrents_dir(ih)
+    os.makedirs(data_dir, exist_ok=True)
+    open(os.path.join(data_dir, "a.bin"), "w").close()
+
+    manager._handle_sha_mismatch(_RemoveSession(), None, job, child, "sha mismatch")
+
+    assert not os.path.exists(data_dir)
+    assert ih not in manager._torrent_jobs
+
+
 def test_job_with_queued_sibling_not_retired(tmp_path):
     """P2-2: retirement must not fire while queued work remains."""
     manager = make_manager(tmp_path)
