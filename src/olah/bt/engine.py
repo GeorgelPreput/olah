@@ -122,6 +122,9 @@ class BtManager:
         # Verified manifest index: dedup_key -> info (request thread safe via _state_lock).
         self._state_lock = threading.Lock()
         self._verified: Dict[str, Dict[str, Any]] = {}
+        # Futures awaiting an engine-thread command; drained on disable so a
+        # dead session thread can never leave a request handler hanging.
+        self._pending_futures: set = set()
 
         # Availability.
         self._available = False
@@ -310,6 +313,32 @@ class BtManager:
         with self._state_lock:
             return self._unavailable_reason
 
+    def _engine_alive(self) -> bool:
+        thread = self._thread
+        return thread is not None and thread.is_alive()
+
+    def _register_future(self, future: asyncio.Future) -> bool:
+        """Track a command future; resolve it at once when no engine thread can
+        consume its command (disable/enable toggling must never hang a caller).
+
+        Returns True when the command may be enqueued.
+        """
+        with self._state_lock:
+            self._pending_futures.add(future)
+            alive = self._engine_alive()
+        if not alive:
+            self._resolve_future(future, None)
+        return alive
+
+    def _resolve_pending_futures(self) -> None:
+        """Resolve everything still awaiting the (now stopped) engine thread."""
+        with self._state_lock:
+            pending = list(self._pending_futures)
+            self._pending_futures.clear()
+        for future in pending:
+            if not future.done():
+                future.set_result(None)
+
     async def effective_settings(self) -> Tuple[bool, int, Dict[str, bool]]:
         """(use_bt, seed_ratio, env_overrides); ValueError propagates to caller."""
         return self.settings.effective()
@@ -432,7 +461,7 @@ class BtManager:
 
         Errors are logged; the HTTP response streaming is never affected.
         """
-        if self._loop is None or self._thread is None:
+        if self._loop is None or not self._engine_alive():
             return
         asyncio.run_coroutine_threadsafe(self._acquire(ctx), self._loop)
 
@@ -516,6 +545,10 @@ class BtManager:
             return
         infohash_v1, file_index, target_full_rel = prepared
         future: asyncio.Future = self._loop.create_future()
+        if not self._register_future(future):
+            # Engine disabled/dead: nothing would consume the command and the
+            # awaiting handler would hang forever.
+            return
         self._cmd_queue.put(("enqueue", generation, infohash_v1, listing, torrent_bytes, ctx, file_index, target_full_rel, future))
         try:
             await future
@@ -640,7 +673,7 @@ class BtManager:
 
     def notify_cache_complete(self, ctx: BtFileContext) -> None:
         """Olah cache fully covers the file: cancel any BT child (dedup bandwidth)."""
-        if self._thread is None:
+        if not self._engine_alive():
             return
         self._cmd_queue.put(("cache_complete", self._generation, ctx.dedup_key()))
 
@@ -696,18 +729,50 @@ class BtManager:
         if seed_ratio is not None:
             self.settings.set(seed_ratio=seed_ratio)
         self.settings.save()
-        if not use_bt if use_bt is not None else False:
-            # use_bt=false: abort jobs, remove handles, discard partials, stop seeds.
-            if self._thread is not None:
+        if use_bt is False:
+            await self._disable_engine()
+        elif use_bt is True:
+            await self._enable_engine()
+        if self.seeder is not None:
+            await self.seeder.on_settings_changed()
+        return self.api_status()
+
+    async def _disable_engine(self) -> None:
+        """Toggle-off: stop the session thread cleanly, report disabled.
+
+        Policy (plan): abort queued/active jobs, remove handles, stop seed
+        handles. Worker registration and the owner lock are KEPT so enable
+        does not race a fresh worker/lock acquisition; a stale-generation
+        bump discards in-flight verification results. All pending command
+        futures are resolved so no request handler hangs on a dead thread.
+        """
+        self._generation += 1
+        thread = self._thread
+        if thread is not None:
+            if thread.is_alive():
                 future: asyncio.Future = self._loop.create_future()
+                self._register_future(future)
                 self._cmd_queue.put(("disable", self._generation, future))
                 try:
                     await future
                 except asyncio.CancelledError:
                     raise
-        if self.seeder is not None:
-            await self.seeder.on_settings_changed()
-        return self.api_status()
+            thread.join(timeout=15)
+            self._thread = None
+        self._set_unavailable("disabled")
+        self._resolve_pending_futures()
+
+    async def _enable_engine(self) -> None:
+        """Toggle-on: recreate the session thread after a disable (P0-5)."""
+        if not self._started or self._engine_alive():
+            return
+        # multi_worker / owner_lock / libtorrent_missing are not recoverable
+        # by toggling; only a clean disable leaves the engine restartable.
+        if self.unavailable_reason() not in (None, "disabled"):
+            return
+        self._thread = threading.Thread(target=self._session_main, daemon=True, name="olah-bt-session")
+        self._thread.start()
+        self._set_available()
 
     # ================================================================ session thread
 
@@ -803,7 +868,11 @@ class BtManager:
         return True
 
     def _resolve_future(self, future: Optional[asyncio.Future], result: Any) -> None:
-        if future is None or future.done():
+        if future is None:
+            return
+        with self._state_lock:
+            self._pending_futures.discard(future)
+        if future.done():
             return
         loop = future.get_loop()
         if isinstance(result, Exception):

@@ -863,7 +863,8 @@ hf download --repo-type dataset Salesforce/wikitext --local-dir wikitext --no-fo
                     offline: "offline mode",
                     worker_grace: "waiting for worker startup grace",
                     unconfigured: "not configured",
-                    shutdown: "shutting down"
+                    shutdown: "shutting down",
+                    disabled: "BitTorrent toggle is off"
                 };
                 var state = data.available
                     ? "Available" + (eff.use_bt ? " and enabled" : " (currently disabled)")

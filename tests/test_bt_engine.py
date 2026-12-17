@@ -16,7 +16,9 @@ stale-generation discard, and status payload shapes.
 import asyncio
 import hashlib
 import os
+import queue
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -715,3 +717,119 @@ def test_torrent_error_fails_active_child(tmp_path):
     assert job.active is None
     assert job.handle is None
     assert session.removed == [job.handle] or len(session.removed) == 1
+
+
+# ---------------------------------------------------------------------------
+# P0-5: disable/enable toggle lifecycle (off must not kill the engine forever)
+# ---------------------------------------------------------------------------
+
+def _fake_session_main(self) -> None:
+    """Command-consuming stand-in for the real libtorrent session loop.
+
+    Consumes commands, resolves the disable future and exits on
+    disable/shutdown; other command futures are deliberately left
+    unresolved (the dead-consumer case the toggle fix must drain).
+    """
+    while True:
+        try:
+            cmd = self._cmd_queue.get(timeout=0.02)
+        except queue.Empty:
+            continue
+        if cmd[0] == "disable":
+            self._resolve_future(cmd[2], None)
+            return
+        if cmd[0] == "shutdown":
+            return
+
+
+def _toggle_manager(tmp_path, monkeypatch):
+    monkeypatch.setattr(bt_engine, "libtorrent_available", lambda: True)
+    monkeypatch.setattr(BtManager, "_session_main", _fake_session_main)
+    return make_manager(tmp_path)
+
+
+def test_apply_settings_off_then_on_restores_engine(tmp_path, monkeypatch):
+    manager = _toggle_manager(tmp_path, monkeypatch)
+
+    async def run():
+        await manager.start()
+        try:
+            assert manager.is_available() is True
+            assert manager._engine_alive() is True
+
+            status = await manager.apply_settings(False, None)
+            assert status["available"] is False
+            assert status["unavailable_reason"] == "disabled"
+            assert manager._thread is None
+            assert manager._engine_alive() is False
+
+            status = await manager.apply_settings(True, None)
+            assert status["available"] is True
+            assert status["unavailable_reason"] is None
+            assert manager._engine_alive() is True
+        finally:
+            await manager.shutdown()
+
+    asyncio.run(run())
+
+
+def test_disable_resolves_pending_enqueue_future(tmp_path, monkeypatch):
+    manager = _toggle_manager(tmp_path, monkeypatch)
+
+    async def run():
+        await manager.start()
+        try:
+            loop = asyncio.get_running_loop()
+            future = loop.create_future()
+            assert manager._register_future(future) is True
+            manager._cmd_queue.put(
+                (
+                    "enqueue", manager._generation, "a" * 40, make_listing(), b"x",
+                    make_ctx(), 0, "model.safetensors", future,
+                )
+            )
+            await asyncio.sleep(0.1)  # the (fake) thread consumes and ignores it
+            await asyncio.wait_for(manager.apply_settings(False, None), 5)
+            # The pending request must resolve, not hang on the dead engine.
+            await asyncio.wait_for(future, 5)
+            assert future.exception() is None
+        finally:
+            await manager.shutdown()
+
+    asyncio.run(run())
+
+
+def test_register_future_resolves_when_engine_dead(tmp_path):
+    manager = make_manager(tmp_path)  # never started: no engine thread
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        manager._loop = loop
+        future = loop.create_future()
+        assert manager._register_future(future) is False
+        await asyncio.wait_for(future, 1)
+        assert future.exception() is None
+
+    asyncio.run(run())
+
+
+def test_enable_does_not_override_other_unavailability(tmp_path, monkeypatch):
+    manager = _toggle_manager(tmp_path, monkeypatch)
+
+    async def run():
+        await manager.start()
+        try:
+            dead = threading.Thread(target=lambda: None)
+            dead.start()
+            dead.join()
+            manager._thread = dead
+            manager._set_unavailable("multi_worker")
+
+            await manager.apply_settings(True, None)
+
+            assert manager.is_available() is False
+            assert manager.unavailable_reason() == "multi_worker"
+        finally:
+            await manager.shutdown()
+
+    asyncio.run(run())
