@@ -665,7 +665,9 @@ class Seeder:
                     flags = int(getattr(fs.file_flags(i), "value", 0))
                 entries.append((fs.file_path(i), fs.file_size(i), flags))
             root_name = str(ti.name())
-            return entries, engine.torrents_dir(str(ti.info_hash()).lower()), root_name
+            # libtorrent 2.x: info_hash() is v2-derived on hybrid torrents;
+            # seed dirs are keyed by the v1 infohash, which is info_hashes().v1.
+            return entries, engine.torrents_dir(str(ti.info_hashes().v1).lower()), root_name
         except Exception as e:
             logger.warning(f"BT seeding: torrent parse failed: {e}")
             return None

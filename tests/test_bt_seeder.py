@@ -1512,3 +1512,40 @@ def test_manager_status_merges_seeder_entries(tmp_path):
     st = manager.status()
     assert sum(1 for j in st["jobs"] if j["infohash"] == "2" * 40) == 1
     assert st["torrents_active"] == len(st["jobs"])
+
+
+# ---------------------------------------------------------------------------
+# Hybrid torrent v1 infohash (real libtorrent): _torrent_paths must key the
+# save dir by info_hashes().v1, not the v2-derived info_hash().
+# ---------------------------------------------------------------------------
+
+def _real_hybrid_torrent_bytes(tmp_path):
+    # 100-byte payload; deterministic (byte-identical across runs).
+    lt = pytest.importorskip("libtorrent")
+    payload = tmp_path / "hybrid-payload"
+    payload.mkdir()
+    (payload / "model.safetensors").write_bytes(b"x" * 100)
+    fs = lt.file_storage()
+    lt.add_files(fs, str(payload))
+    t = lt.create_torrent(fs, piece_size=16384)
+    lt.set_piece_hashes(t, str(tmp_path))
+    return bytes(lt.bencode(t.generate()))
+
+
+def test_torrent_paths_keys_save_dir_by_v1_infohash(tmp_path):
+    torrent_bytes = _real_hybrid_torrent_bytes(tmp_path)
+    lt = pytest.importorskip("libtorrent")
+    ti = lt.torrent_info(torrent_bytes)
+    v1 = str(ti.info_hashes().v1).lower()
+    # Premise: on a hybrid torrent info_hash() is NOT the v1 infohash.
+    assert str(ti.info_hash()).lower() != v1
+    manager = FakeManager(tmp_path)
+    seeder = _seeder(manager)
+
+    result = seeder._torrent_paths(manager, torrent_bytes)
+
+    assert result is not None
+    entries, save_path, root_name = result
+    assert save_path == manager.torrents_dir(v1)
+    assert entries == [("hybrid-payload/model.safetensors", 100, 0)]
+    assert root_name == "hybrid-payload"
