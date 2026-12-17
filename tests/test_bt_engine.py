@@ -69,7 +69,10 @@ def make_manager(tmp_path, grace=0):
 # Availability gating
 # ---------------------------------------------------------------------------
 
-def test_start_without_libtorrent_reports_missing(tmp_path):
+def test_start_without_libtorrent_reports_missing(tmp_path, monkeypatch):
+    # Hermetic: force the availability check False even when libtorrent is
+    # installed, so the missing-extra path is exercised deterministically.
+    monkeypatch.setattr(bt_engine, "libtorrent_available", lambda: False)
     manager = make_manager(tmp_path)
 
     async def run():
