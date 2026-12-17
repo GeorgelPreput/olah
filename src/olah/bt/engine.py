@@ -900,17 +900,28 @@ class BtManager:
             elif isinstance(alert, lt.torrent_removed_alert):
                 self._on_torrent_removed(alert.handle)
             elif isinstance(alert, lt.torrent_error_alert):
-                self._on_torrent_error(alert.handle, str(alert.message()))
+                self._on_torrent_error(session, alert.handle, str(alert.message()))
             else:
                 # Track counters opportunistically from stats alerts' payloads.
                 self._poll_counters(session)
         except Exception:
             logger.exception("BT alert handling failed")
 
+    @staticmethod
+    def _job_key_from_handle(handle) -> Optional[str]:
+        # Alerts carry fresh wrapper objects each time, so handle identity (is)
+        # never matches a stored handle; jobs are keyed by lowercase v1 infohash.
+        if handle is None:
+            return None
+        try:
+            return str(handle.info_hash()).lower()
+        except Exception:
+            return None
+
     def _find_job_by_handle(self, handle) -> Optional[TorrentJob]:
-        for job in self._torrent_jobs.values():
-            if job.handle is handle:
-                return job
+        key = self._job_key_from_handle(handle)
+        if key is not None:
+            return self._torrent_jobs.get(key)
         return None
 
     def _on_torrent_finished(self, session, lt, handle) -> None:
@@ -963,7 +974,7 @@ class BtManager:
         if job is not None and job.state == TorrentJobState.REMOVING:
             job.handle = None
 
-    def _on_torrent_error(self, handle, message: str) -> None:
+    def _on_torrent_error(self, session, handle, message: str) -> None:
         job = self._find_job_by_handle(handle)
         if job is None:
             return
@@ -971,7 +982,22 @@ class BtManager:
         child = job.active
         job.error = message
         if child is not None:
-            self._fail_child(job, child, message)
+            self._fail_child(session, job, child, message)
+
+    def _fail_child(self, session, job: TorrentJob, child: FetchChild, message: str) -> None:
+        """Engine-thread failure: drop the handle like cancel, fail the child.
+
+        No negative cache: torrent errors (tracker/unreachable peer) are
+        transient, unlike SHA mismatches.
+        """
+        try:
+            if job.handle is not None:
+                session.remove_torrent(job.handle)
+        except Exception:
+            pass
+        job.handle = None
+        job.state = TorrentJobState.REMOVING
+        self._finish_child(job, child, ok=False)
 
     def _hash_child_file(self, job: TorrentJob, child: FetchChild) -> Dict[str, Any]:
         """Hash the downloaded file from the exact disk path libtorrent wrote.

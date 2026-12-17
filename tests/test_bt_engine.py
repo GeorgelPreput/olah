@@ -595,3 +595,123 @@ def test_enqueue_fetch_skips_negative_cached_exact(tmp_path):
     assert resolves == [ctx, ctx]
     # Previously fetched (and re-prepared) the torrent on every trigger.
     assert fetches == [listing]
+
+
+# ---------------------------------------------------------------------------
+# Alert-handle matching: alerts carry fresh libtorrent wrapper objects, so
+# handle identity (``is``) never matches a stored handle. Jobs must be found
+# by infohash key instead (no libtorrent needed).
+# ---------------------------------------------------------------------------
+
+class _FakeInfoHash:
+    def __init__(self, value):
+        self._value = value
+
+    def __str__(self):
+        return self._value
+
+
+class _FakeHandle:
+    """Minimal torrent_handle: fresh instances are never identical (is False)."""
+
+    calls = []  # shared: alerts act on fresh wrappers, not the stored one
+
+    def __init__(self, infohash):
+        self._infohash = _FakeInfoHash(infohash)
+
+    def info_hash(self):
+        return self._infohash
+
+    def torrent_file(self):
+        raise RuntimeError("no metadata")
+
+    def file_priority(self, index, priority):
+        _FakeHandle.calls.append(("priority", index, priority))
+
+    def pause(self):
+        _FakeHandle.calls.append(("pause",))
+
+    def flush_cache(self):
+        _FakeHandle.calls.append(("flush",))
+
+    def save_resume_data(self):
+        _FakeHandle.calls.append(("save_resume",))
+
+
+class _FakeSession:
+    def __init__(self):
+        self.removed = []
+
+    def remove_torrent(self, handle):
+        self.removed.append(handle)
+
+
+class _FakeLt:
+    @staticmethod
+    def write_resume_data(params):
+        return b"resume-bytes"
+
+
+def make_fetch_job(manager, infohash="a" * 40):
+    job = TorrentJob(infohash, make_listing(infohash), b"torrent-bytes")
+    job.state = TorrentJobState.FETCHING
+    job.active = FetchChild(make_ctx(), job.listing, b"torrent-bytes", 1)
+    manager._torrent_jobs[infohash] = job
+    return job
+
+
+def test_find_job_by_handle_matches_fresh_wrapper(tmp_path):
+    manager = make_manager(tmp_path)
+    job = make_fetch_job(manager)
+    job.handle = _FakeHandle("A" * 40)  # stored under mixed case, key is lower
+
+    # Same infohash, different wrapper object: must match (identity never does).
+    assert manager._find_job_by_handle(_FakeHandle("a" * 40)) is job
+    assert manager._find_job_by_handle(job.handle) is job
+    assert manager._find_job_by_handle(_FakeHandle("b" * 40)) is None
+    assert manager._find_job_by_handle(None) is None
+
+
+def test_alert_chain_advances_fetching_to_removed(tmp_path):
+    manager = make_manager(tmp_path)
+    job = make_fetch_job(manager)
+    finalized = []
+    manager._finalize_child = lambda j: finalized.append(j)
+    session = _FakeSession()
+    job.handle = _FakeHandle("a" * 40)
+    _FakeHandle.calls = []
+
+    # Each alert delivers a fresh wrapper object with equal infohash.
+    manager._on_torrent_finished(session, None, _FakeHandle("a" * 40))
+    assert job.state == TorrentJobState.FLUSHING
+    assert ("pause",) in _FakeHandle.calls
+    assert ("flush",) in _FakeHandle.calls
+
+    manager._on_cache_flushed(session, None, _FakeHandle("a" * 40))
+    assert job.state == TorrentJobState.SAVING_RESUME
+    assert ("save_resume",) in _FakeHandle.calls
+
+    manager._on_resume_data(session, _FakeLt(), _FakeHandle("a" * 40), None)
+    assert job.state == TorrentJobState.REMOVING
+    assert session.removed and job.handle is None
+    assert finalized == [job]
+    assert os.path.exists(manager.resume_path(job.infohash_v1))
+
+    # torrent_removed after the explicit removal: no crash, stays cleared.
+    manager._on_torrent_removed(_FakeHandle("a" * 40))
+    assert job.handle is None
+
+
+def test_torrent_error_fails_active_child(tmp_path):
+    manager = make_manager(tmp_path)
+    job = make_fetch_job(manager)
+    job.handle = _FakeHandle("a" * 40)
+    session = _FakeSession()
+
+    manager._on_torrent_error(session, _FakeHandle("a" * 40), "boom")
+
+    assert job.error == "boom"
+    assert job.state == TorrentJobState.FAILED
+    assert job.active is None
+    assert job.handle is None
+    assert session.removed == [job.handle] or len(session.removed) == 1
