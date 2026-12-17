@@ -695,6 +695,8 @@ class BtManager:
     # ------------------------------------------------------------- status
 
     def status(self) -> Dict[str, Any]:
+        # Snapshot under the lock; the folder-size walk (filesystem I/O) runs
+        # after it is released so a long walk never stalls the engine thread.
         with self._state_lock:
             jobs = []
             for job in self._torrent_jobs.values():
@@ -702,16 +704,17 @@ class BtManager:
                 child = job.active
                 if child is not None:
                     files.append(child.ctx.file_path)
-                for c in job.children:
+                for c in list(job.children):
                     files.append(c.ctx.file_path)
                 jobs.append({"infohash": job.infohash_v1, "state": job.state, "files": files})
-            return {
+            snapshot = {
                 "torrents_active": len(self._torrent_jobs),
                 "uploaded_bytes": self._uploaded_bytes,
                 "downloaded_bytes": self._downloaded_bytes,
-                "bt_data_bytes": self._bt_data_size(),
                 "jobs": jobs,
             }
+        snapshot["bt_data_bytes"] = self._bt_data_size()
+        return snapshot
 
     def _bt_data_size(self) -> int:
         from olah.utils.disk_utils import get_folder_size
@@ -859,21 +862,26 @@ class BtManager:
             self._cancel_child_by_key(session, lt, dedup_key, generation)
             return True
         if kind == "activate_next":
-            job = self._torrent_jobs.get(cmd[1])
-            if job is not None and job.active is None and job.children:
+            with self._state_lock:
+                job = self._torrent_jobs.get(cmd[1])
+                idle = job is not None and job.active is None
+                queued = job is not None and bool(job.children)
+            if job is not None and idle and queued:
                 self._activate_next_child(session, lt, job)
-            elif job is not None and job.active is None and not job.children:
+            elif job is not None and idle and not queued:
                 self._retire_job(session, lt, job)
             return True
         if kind == "sha_mismatch":
             _, infohash, child, message = cmd
-            job = self._torrent_jobs.get(infohash)
+            with self._state_lock:
+                job = self._torrent_jobs.get(infohash)
             if job is not None:
                 self._handle_sha_mismatch(session, lt, job, child, message)
             return True
         if kind == "child_done":
             _, infohash, child = cmd
-            job = self._torrent_jobs.get(infohash)
+            with self._state_lock:
+                job = self._torrent_jobs.get(infohash)
             if job is not None:
                 self._finish_child(job, child, ok=True)
             return True
@@ -893,14 +901,17 @@ class BtManager:
             loop.call_soon_threadsafe(future.set_result, result)
 
     def _teardown_session(self, session, lt) -> None:
-        for job in list(self._torrent_jobs.values()):
+        # Snapshot under the lock; remove_torrent runs outside it.
+        with self._state_lock:
+            handles = [job.handle for job in self._torrent_jobs.values() if job.handle is not None]
+        for handle in handles:
             try:
-                if job.handle is not None:
-                    session.remove_torrent(job.handle)
+                session.remove_torrent(handle)
             except Exception:
                 pass
-        self._torrent_jobs.clear()
-        self._interest.clear()
+        with self._state_lock:
+            self._torrent_jobs.clear()
+            self._interest.clear()
         try:
             session.pause()
             session.abort()
@@ -910,34 +921,40 @@ class BtManager:
     # ------------------------------------------------------- child engine
 
     def _start_child(self, session, lt, infohash: str, listing: TorrentListing, torrent_bytes: bytes, ctx: BtFileContext, file_index: int, target_full_rel: Optional[str], generation: int) -> None:
-        job = self._torrent_jobs.get(infohash)
-        if job is None:
-            job = TorrentJob(infohash, listing, torrent_bytes)
-            job.generation = generation
-            self._torrent_jobs[infohash] = job
-        # Collapse duplicate acquisitions: the same file already active or
-        # queued for this infohash must not get a second child (it would
-        # re-run the hash-check and full-file SHA-256), nor a second
-        # interest refcount that would never be released.
         key = ctx.dedup_key()
-        if (job.active is not None and job.active.ctx.dedup_key() == key) or any(
-            c.ctx.dedup_key() == key for c in job.children
-        ):
-            return
-        child = FetchChild(ctx, listing, torrent_bytes, generation)
-        child.file_index = file_index
-        child.torrent_rel_path = target_full_rel
-        job.children.append(child)
-        self._interest[ctx.dedup_key()] = self._interest.get(ctx.dedup_key(), 0) + 1
-        if job.active is None:
+        # One locked section for the registry/children/interest mutation: the
+        # dedup check must not race a concurrent enqueue, and readers
+        # (status/is_fetching) must never see a half-built child.
+        with self._state_lock:
+            job = self._torrent_jobs.get(infohash)
+            if job is None:
+                job = TorrentJob(infohash, listing, torrent_bytes)
+                job.generation = generation
+                self._torrent_jobs[infohash] = job
+            # Collapse duplicate acquisitions: the same file already active or
+            # queued for this infohash must not get a second child (it would
+            # re-run the hash-check and full-file SHA-256), nor a second
+            # interest refcount that would never be released.
+            if (job.active is not None and job.active.ctx.dedup_key() == key) or any(
+                c.ctx.dedup_key() == key for c in job.children
+            ):
+                return
+            child = FetchChild(ctx, listing, torrent_bytes, generation)
+            child.file_index = file_index
+            child.torrent_rel_path = target_full_rel
+            job.children.append(child)
+            self._interest[key] = self._interest.get(key, 0) + 1
+            idle = job.active is None
+        if idle:
             self._activate_next_child(session, lt, job)
 
     def _activate_next_child(self, session, lt, job: TorrentJob) -> None:
-        if not job.children:
-            self._retire_job(session, lt, job)
-            return
-        child = job.children.popleft()
-        job.active = child
+        with self._state_lock:
+            if not job.children:
+                self._torrent_jobs.pop(job.infohash_v1, None)
+                return
+            child = job.children.popleft()
+            job.active = child
         save_path = self.torrents_dir(job.infohash_v1)
         os.makedirs(save_path, exist_ok=True)
         atp = lt.add_torrent_params()
@@ -967,11 +984,12 @@ class BtManager:
             handle.file_priority(i, 0)
         handle.file_priority(child.file_index, 4)
         handle.resume()
-        job.handle = handle
-        job.state = TorrentJobState.FETCHING
-        # Stall timer starts now; the first tick records the progress baseline.
-        job.active_since = time.monotonic()
-        job.active_progress = None
+        with self._state_lock:
+            job.handle = handle
+            job.state = TorrentJobState.FETCHING
+            # Stall timer starts now; the first tick records the progress baseline.
+            job.active_since = time.monotonic()
+            job.active_progress = None
 
     def _handle_alert(self, session, lt, alert) -> None:
         try:
@@ -1004,14 +1022,18 @@ class BtManager:
 
     def _find_job_by_handle(self, handle) -> Optional[TorrentJob]:
         key = self._job_key_from_handle(handle)
-        if key is not None:
+        if key is None:
+            return None
+        with self._state_lock:
             return self._torrent_jobs.get(key)
-        return None
 
     def _on_torrent_finished(self, session, lt, handle) -> None:
         job = self._find_job_by_handle(handle)
-        if job is None or job.active is None or job.state != TorrentJobState.FETCHING:
+        if job is None:
             return
+        with self._state_lock:
+            if job.active is None or job.state != TorrentJobState.FETCHING:
+                return
         # Target file pieces complete: clear priorities, pause, flush cache.
         try:
             fs = handle.torrent_file().files()
@@ -1020,22 +1042,30 @@ class BtManager:
         except Exception:
             pass
         handle.pause()
-        job.state = TorrentJobState.FLUSHING
+        with self._state_lock:
+            job.state = TorrentJobState.FLUSHING
         handle.flush_cache()
 
     def _on_cache_flushed(self, session, lt, handle) -> None:
         job = self._find_job_by_handle(handle)
-        if job is None or job.state != TorrentJobState.FLUSHING:
+        if job is None:
             return
-        job.state = TorrentJobState.SAVING_RESUME
+        with self._state_lock:
+            if job.state != TorrentJobState.FLUSHING:
+                return
+            job.state = TorrentJobState.SAVING_RESUME
         handle.save_resume_data()
 
     def _on_resume_data(self, session, lt, handle, params) -> None:
         job = self._find_job_by_handle(handle)
-        if job is None or job.state != TorrentJobState.SAVING_RESUME:
+        if job is None:
             return
+        with self._state_lock:
+            if job.state != TorrentJobState.SAVING_RESUME:
+                return
         resume_bytes = bytes(lt.write_resume_data(params))
-        job.resume_bytes = resume_bytes
+        with self._state_lock:
+            job.resume_bytes = resume_bytes
         try:
             os.makedirs(os.path.dirname(self.resume_path(job.infohash_v1)), exist_ok=True)
             tmp = self.resume_path(job.infohash_v1) + f".tmp.{os.getpid()}"
@@ -1048,23 +1078,28 @@ class BtManager:
             logger.warning("BT: persisting resume data failed")
         # Remove the fetch handle completely WITHOUT deleting files; hashing
         # starts only after the handle is gone.
-        job.state = TorrentJobState.REMOVING
+        with self._state_lock:
+            job.state = TorrentJobState.REMOVING
         session.remove_torrent(handle)
-        job.handle = None
+        with self._state_lock:
+            job.handle = None
         self._finalize_child(job)
 
     def _on_torrent_removed(self, handle) -> None:
         job = self._find_job_by_handle(handle)
-        if job is not None and job.state == TorrentJobState.REMOVING:
-            job.handle = None
+        if job is not None:
+            with self._state_lock:
+                if job.state == TorrentJobState.REMOVING:
+                    job.handle = None
 
     def _on_torrent_error(self, session, handle, message: str) -> None:
         job = self._find_job_by_handle(handle)
         if job is None:
             return
         logger.warning(f"BT torrent {job.infohash_v1} error: {message}")
-        child = job.active
-        job.error = message
+        with self._state_lock:
+            child = job.active
+            job.error = message
         if child is not None:
             self._fail_child(session, job, child, message)
 
@@ -1074,13 +1109,16 @@ class BtManager:
         No negative cache: torrent errors (tracker/unreachable peer) are
         transient, unlike SHA mismatches.
         """
-        try:
-            if job.handle is not None:
-                session.remove_torrent(job.handle)
-        except Exception:
-            pass
-        job.handle = None
-        job.state = TorrentJobState.REMOVING
+        with self._state_lock:
+            handle = job.handle
+        if handle is not None:
+            try:
+                session.remove_torrent(handle)
+            except Exception:
+                pass
+        with self._state_lock:
+            job.handle = None
+            job.state = TorrentJobState.REMOVING
         self._finish_child(job, child, ok=False)
 
     def _fetch_timeout_tick(self, session, lt) -> None:
@@ -1097,19 +1135,31 @@ class BtManager:
         if timeout <= 0:
             return
         now = time.monotonic()
-        for job in list(self._torrent_jobs.values()):
-            child = job.active
-            if child is None or job.state != TorrentJobState.FETCHING or job.handle is None:
+        with self._state_lock:
+            jobs = list(self._torrent_jobs.values())
+        for job in jobs:
+            with self._state_lock:
+                child = job.active
+                handle = job.handle
+                eligible = (
+                    child is not None
+                    and job.state == TorrentJobState.FETCHING
+                    and handle is not None
+                )
+            if not eligible:
                 continue
             try:
-                progress = int(job.handle.status().total_payload_download)
+                progress = int(handle.status().total_payload_download)
             except Exception:
                 continue  # status unreadable this pass; retry next tick
-            if job.active_progress is None or progress > job.active_progress:
-                job.active_progress = progress
-                job.active_since = now
-                continue
-            if now - job.active_since > timeout:
+            with self._state_lock:
+                if job.active_progress is None or progress > job.active_progress:
+                    job.active_progress = progress
+                    job.active_since = now
+                    stalled = False
+                else:
+                    stalled = now - job.active_since > timeout
+            if stalled:
                 logger.warning(
                     f"BT fetch stalled for {job.infohash_v1}:{child.ctx.file_path}: "
                     f"no download progress for {timeout}s; failing child (transient)"
@@ -1143,10 +1193,11 @@ class BtManager:
 
     def _finalize_child(self, job: TorrentJob) -> None:
         """Handle gone: verify the child's file on the I/O executor."""
-        child = job.active
-        if child is None:
-            return
-        job.state = TorrentJobState.VERIFYING
+        with self._state_lock:
+            child = job.active
+            if child is None:
+                return
+            job.state = TorrentJobState.VERIFYING
         generation = child.generation
 
         future = self._io_executor.submit(self._hash_child_file, job, child)
@@ -1229,42 +1280,71 @@ class BtManager:
                 self._interest.pop(key, None)
             else:
                 self._interest[key] = count
-        job.active = None
-        job.active_since = None
-        job.active_progress = None
-        job.state = TorrentJobState.DONE if ok else TorrentJobState.FAILED
-        if job.children:
-            # FIFO: the next file child activates on the engine thread, where
-            # the libtorrent session lives.
-            job.state = TorrentJobState.ADDING
+            job.active = None
+            job.active_since = None
+            job.active_progress = None
+            if job.children:
+                # FIFO: the next file child activates on the engine thread, where
+                # the libtorrent session lives.
+                job.state = TorrentJobState.ADDING
+                wake = True
+            else:
+                job.state = TorrentJobState.DONE if ok else TorrentJobState.FAILED
+                wake = False
+        if wake:
             self._cmd_queue.put(("activate_next", job.infohash_v1))
 
     def _cancel_child_by_key(self, session, lt, dedup_key: str, generation: int) -> None:
-        for job in self._torrent_jobs.values():
-            child = job.active
-            if child is not None and child.ctx.dedup_key() == dedup_key and child.generation == generation:
-                if job.handle is not None:
-                    session.remove_torrent(job.handle)
-                job.handle = None
+        with self._state_lock:
+            jobs = list(self._torrent_jobs.values())
+        for job in jobs:
+            with self._state_lock:
+                child = job.active
+                active_match = (
+                    child is not None
+                    and child.ctx.dedup_key() == dedup_key
+                    and child.generation == generation
+                )
+                if active_match:
+                    handle = job.handle
+                    queued = None
+                else:
+                    handle = None
+                    queued = None
+                    for candidate in list(job.children):
+                        if candidate.ctx.dedup_key() == dedup_key:
+                            queued = candidate
+                            break
+            if active_match:
+                if handle is not None:
+                    try:
+                        session.remove_torrent(handle)
+                    except Exception:
+                        pass
+                with self._state_lock:
+                    job.handle = None
                 self._finish_child(job, child, ok=False)
                 return
-            for queued in list(job.children):
-                if queued.ctx.dedup_key() == dedup_key:
+            if queued is not None:
+                with self._state_lock:
                     job.children.remove(queued)
-                    with self._state_lock:
-                        self._interest.pop(dedup_key, None)
-                    return
+                    self._interest.pop(dedup_key, None)
+                return
 
     def _retire_job(self, session, lt, job: TorrentJob) -> None:
-        self._torrent_jobs.pop(job.infohash_v1, None)
+        with self._state_lock:
+            self._torrent_jobs.pop(job.infohash_v1, None)
 
     def _poll_counters(self, session) -> None:
         try:
             stats = session.status()
-            self._uploaded_bytes = int(stats.total_payload_upload)
-            self._downloaded_bytes = int(stats.total_payload_download)
+            uploaded = int(stats.total_payload_upload)
+            downloaded = int(stats.total_payload_download)
         except Exception:
-            pass
+            return
+        with self._state_lock:
+            self._uploaded_bytes = uploaded
+            self._downloaded_bytes = downloaded
 
 
 def _olah_version() -> str:
