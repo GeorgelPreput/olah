@@ -449,6 +449,43 @@ async def test_maybe_seed_single_file_adds_seed_and_state(tmp_path):
     assert data["seeds"]["1" * 40]["origin"] == "hf"
 
 
+@pytest.mark.asyncio
+async def test_maybe_seed_skips_root_prefixed_pad_entries(tmp_path):
+    """Live-style multi-file torrent (BEP-47 pads as <root>/.pad/<len>, bare
+    or indexed, with the pad attribute set or not): pads are neither
+    materialized nor required; only real files are, and seeding completes."""
+    payload = b"hello world payload"
+    other = b"other payload"
+    other_sha = hashlib.sha256(other).hexdigest()
+    ctx1 = _materialize_ctx(tmp_path, payload, SHA, file_path="README.md")
+    ctx2 = _materialize_ctx(tmp_path, other, other_sha, file_path="model.bin")
+    manager = FakeManager(tmp_path)
+    manager.prepared = ("1" * 40, -1, None)
+    seeder = _seeder(manager)
+    root = "org--repo@abc123def4"
+    seeder._torrent_paths = lambda engine, tb: (
+        [
+            (root + "/README.md", len(payload), 0),
+            (root + "/.pad/252105", 252105, 1),
+            (root + "/model.bin", len(other), 0),
+            (root + "/.pad/1-189600", 189600, 1),
+            (root + "/.pad/180424", 180424, 0),
+        ],
+        manager.torrents_dir("1" * 40),
+        root,
+    )
+    listing = make_listing()
+    seeded = await seeder._maybe_seed(listing, b"t", [ctx1, ctx2], seed_ratio=1)
+    assert seeded is True
+    assert manager.seeded == ["1" * 40]
+    base = Path(manager.torrents_dir("1" * 40)) / root
+    # Only real files materialized, at the full disk paths libtorrent expects.
+    assert (base / "README.md").read_bytes() == payload
+    assert (base / "model.bin").read_bytes() == other
+    # Pad entries never materialized: no .pad directory at all.
+    assert not (base / ".pad").exists()
+
+
 # ---------------------------------------------------------------------------
 # P1-B: pre-existing (non-cache) files are trusted only when verified
 # ---------------------------------------------------------------------------

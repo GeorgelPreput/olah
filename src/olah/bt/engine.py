@@ -1101,7 +1101,7 @@ class BtManager:
                     flags = int(fs.file_flags(i))
                 except Exception:
                     flags = int(getattr(fs.file_flags(i), "value", 0))
-                if not (flags & bt_verify.LT_FLAG_PAD_FILE):
+                if not bt_verify.is_pad_entry(fs.file_path(i), flags):
                     total += fs.file_size(i)
                     files.append(fs.file_path(i))
         except Exception:
