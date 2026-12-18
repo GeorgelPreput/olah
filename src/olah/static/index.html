@@ -480,6 +480,28 @@
             color: var(--muted);
         }
 
+        .lock-pill {
+            display: inline-flex;
+            align-items: center;
+            padding: 0.15rem 0.55rem;
+            border: 1px solid rgba(184, 92, 56, 0.3);
+            border-radius: 999px;
+            background: rgba(184, 92, 56, 0.1);
+            color: var(--accent-deep);
+            font-size: 0.75rem;
+            font-weight: 700;
+        }
+
+        .lock-pill[hidden] {
+            display: none;
+        }
+
+        html[data-theme="dark"] .lock-pill {
+            border-color: rgba(223, 135, 95, 0.35);
+            background: rgba(223, 135, 95, 0.14);
+            color: #ffd8c4;
+        }
+
         .inline-code {
             display: inline-block;
             padding: 0.22rem 0.5rem;
@@ -689,10 +711,11 @@ hf download --repo-type dataset Salesforce/wikitext --local-dir wikitext --no-fo
                         copy. The first fetch still comes from Hugging Face; BitTorrent acts as a verified
                         secondary source and survives cache eviction.
                     </p>
-                    <div style="display: grid; gap: 12px; max-width: 520px;">
-                        <label style="display: flex; align-items: center; gap: 10px;">
+                    <div style="display: grid; gap: 12px;">
+                        <label style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
                             <input type="checkbox" id="bt-use-toggle">
                             <strong>Use BitTorrent</strong>
+                            <span class="lock-pill" id="bt-use-lock" hidden></span>
                         </label>
                         <div class="hint" id="bt-status" style="margin: 0;"></div>
                         <div>
@@ -849,13 +872,14 @@ hf download --repo-type dataset Salesforce/wikitext --local-dir wikitext --no-fo
             var saveButton = document.getElementById("bt-save");
             var statusEl = document.getElementById("bt-status");
             var noteEl = document.getElementById("bt-note");
+            var useLockEl = document.getElementById("bt-use-lock");
 
             function render(data) {
                 var stored = data.stored || {};
                 var eff = data.effective || {};
                 var status = data.status || {};
                 var overrides = data.env_overrides || {};
-                useToggle.checked = !!stored.use_bt;
+                useToggle.checked = !!(overrides.USE_BT ? eff.use_bt : stored.use_bt);
                 var reasons = {
                     libtorrent_missing: "libtorrent not installed (pip install 'olah[bt]')",
                     multi_worker: "multi-worker mode (BitTorrent is single-process only)",
@@ -879,6 +903,11 @@ hf download --repo-type dataset Salesforce/wikitext --local-dir wikitext --no-fo
                 var locked = !data.writable || !!overrides.USE_BT;
                 useToggle.disabled = locked;
                 saveButton.disabled = locked;
+                var lockReason = overrides.USE_BT
+                    ? "Locked by USE_BT env var (showing active value)"
+                    : (!data.writable ? "Locked: settings are read-only" : "");
+                useLockEl.hidden = !lockReason;
+                useLockEl.textContent = lockReason;
                 noteEl.textContent = "";
             }
 
