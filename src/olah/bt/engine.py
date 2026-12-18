@@ -86,7 +86,6 @@ class FetchChild:
         self.torrent_rel_path: Optional[str] = None
         self.resume_bytes: Optional[bytes] = None
         self.manifest: Optional[Dict[str, Any]] = None
-        self.waiters: List[asyncio.Future] = []
 
 
 class TorrentJob:
@@ -107,8 +106,6 @@ class TorrentJob:
         # the child leaves the active slot.
         self.active_since: Optional[float] = None
         self.active_progress: Optional[int] = None
-        # Seed handle separation (PR2 uses this gate).
-        self.seed_blocked_reason: Optional[str] = None
 
 
 def _session_settings(listen: str, user_agent: str, enable_dht: bool) -> dict:
@@ -142,7 +139,6 @@ class BtManager:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._cmd_queue: "queue.Queue" = queue.Queue()
         self._thread: Optional[threading.Thread] = None
-        self._shutdown_event = threading.Event()
         self._started = False
         self._generation = 0
 
@@ -423,10 +419,6 @@ class BtManager:
             if not future.done():
                 future.set_result(None)
 
-    async def effective_settings(self) -> Tuple[bool, int, Dict[str, bool]]:
-        """(use_bt, seed_ratio, env_overrides); ValueError propagates to caller."""
-        return self.settings.effective()
-
     # ---------------------------------------------------- worker registry
 
     def _write_worker_file(self) -> None:
@@ -524,9 +516,8 @@ class BtManager:
         for its infohash exists; stat must still match."""
         with self._state_lock:
             info = self._verified.get(ctx.dedup_key())
-        if info is None:
-            return None
-        with self._state_lock:
+            if info is None:
+                return None
             job = self._torrent_jobs.get(info["infohash_v1"])
             if job is not None and job.handle is not None:
                 return None  # suspended: fetch handle active
@@ -552,7 +543,7 @@ class BtManager:
     async def _acquire(self, ctx: BtFileContext) -> None:
         generation = self._generation
         try:
-            use_bt, _seed_ratio, _ = await self.effective_settings()
+            use_bt, _seed_ratio, _ = self.settings.effective()
         except ValueError as e:
             logger.warning(f"BT settings invalid: {e}")
             return
@@ -572,12 +563,8 @@ class BtManager:
         await self._enqueue_fetch(ctx, generation)
 
     def _eligible_size(self, file_size: int) -> bool:
-        if file_size < 0:
-            return False
         max_size = self._config.bt_max_size
-        if max_size is not None and file_size > max_size:
-            return False
-        return True
+        return file_size >= 0 and (max_size is None or file_size <= max_size)
 
     async def _enqueue_fetch(self, ctx: BtFileContext, generation: int) -> None:
         assert self._loop is not None and self._http is not None
@@ -634,10 +621,7 @@ class BtManager:
             # awaiting handler would hang forever.
             return
         self._cmd_queue.put(("enqueue", generation, infohash_v1, listing, torrent_bytes, ctx, file_index, target_full_rel, future))
-        try:
-            await future
-        except asyncio.CancelledError:
-            raise
+        await future
 
     async def _negative_cache_exact(self, listing: TorrentListing, ctx: BtFileContext) -> None:
         # Exact (provider, infohash, file identity) tuple; long/permanent.
@@ -889,10 +873,7 @@ class BtManager:
                 future: asyncio.Future = self._loop.create_future()
                 self._register_future(future)
                 self._cmd_queue.put(("disable", self._generation, future))
-                try:
-                    await future
-                except asyncio.CancelledError:
-                    raise
+                await future
             thread.join(timeout=15)
             self._thread = None
         self._set_unavailable("disabled")
@@ -940,7 +921,6 @@ class BtManager:
                     break
                 try:
                     if not self._handle_command(session, lt, cmd):
-                        session = None
                         return
                 except Exception:
                     logger.exception("BT engine command failed")
@@ -1212,9 +1192,8 @@ class BtManager:
                 downloaded = int(getattr(st, "all_time_download", 0))
             except Exception:
                 continue
+            ratio = (uploaded - baseline) / total
             with self._state_lock:
-                baseline = self._seed_baselines.get(infohash, 0)
-                ratio = (uploaded - baseline) / total
                 entry = self._seed_status.get(infohash)
                 if entry is not None:
                     entry["uploaded_bytes"] = uploaded - baseline
@@ -1242,10 +1221,7 @@ class BtManager:
         self._cmd_queue.put(
             ("add_seed", self._generation, infohash, torrent_bytes, listing, future)
         )
-        try:
-            result = await future
-        except asyncio.CancelledError:
-            raise
+        result = await future
         if isinstance(result, Exception):
             logger.warning(f"BT seeding add failed: {result}")
             return None
@@ -1258,10 +1234,7 @@ class BtManager:
         if not self._register_future(future):
             return False  # engine disabled/dead: nothing would consume this
         self._cmd_queue.put(("remove_seed", self._generation, infohash, cleanup, future))
-        try:
-            return bool(await future)
-        except asyncio.CancelledError:
-            raise
+        return bool(await future)
 
     def _resolve_future(self, future: Optional[asyncio.Future], result: Any) -> None:
         if future is None:
@@ -1751,7 +1724,6 @@ class BtManager:
                 )
                 if active_match:
                     handle = job.handle
-                    queued = None
                 else:
                     handle = None
                     queued = None
