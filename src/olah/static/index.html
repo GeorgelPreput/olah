@@ -518,6 +518,75 @@
             justify-self: start;
         }
 
+        .bt-ratio-row {
+            display: grid;
+            grid-template-columns: auto minmax(0, 1fr);
+            align-items: center;
+            column-gap: 10px;
+            row-gap: 6px;
+        }
+
+        .bt-ratio-label {
+            white-space: nowrap;
+        }
+
+        .bt-range-wrap {
+            display: grid;
+            gap: 4px;
+            min-width: 0;
+        }
+
+        .bt-range {
+            width: 100%;
+            margin: 0;
+            accent-color: var(--accent);
+            cursor: pointer;
+        }
+
+        .bt-range:disabled {
+            opacity: 0.55;
+            cursor: not-allowed;
+        }
+
+        .bt-range-scale {
+            position: relative;
+            height: 1.1rem;
+            color: var(--muted);
+            font-size: 0.75rem;
+        }
+
+        .bt-range-scale span {
+            position: absolute;
+            top: 0;
+            transform: translateX(-50%);
+            white-space: nowrap;
+        }
+
+        .bt-range-scale span:nth-child(1) {
+            left: 0;
+            transform: none;
+        }
+
+        .bt-range-scale span:nth-child(2) { left: 20%; }
+        .bt-range-scale span:nth-child(3) { left: 40%; }
+        .bt-range-scale span:nth-child(4) { left: 60%; }
+        .bt-range-scale span:nth-child(5) { left: 80%; }
+
+        .bt-range-scale span:nth-child(6) {
+            left: 100%;
+            transform: translateX(-100%);
+        }
+
+        .bt-range-scale span.is-active {
+            color: var(--accent-deep);
+            font-weight: 700;
+        }
+
+        .bt-ratio-row .lock-pill {
+            grid-column: 1 / -1;
+            justify-self: start;
+        }
+
         .switch {
             position: relative;
             display: inline-flex;
@@ -801,6 +870,16 @@ hf download --repo-type dataset Salesforce/wikitext --local-dir wikitext --no-fo
                                 <span class="switch-track" aria-hidden="true"></span>
                             </label>
                         </div>
+                        <div class="bt-ratio-row">
+                            <label class="bt-ratio-label" for="bt-ratio-slider"><strong>Seed back</strong></label>
+                            <div class="bt-range-wrap">
+                                <input type="range" class="bt-range" id="bt-ratio-slider" min="0" max="5" step="1" value="0" aria-label="Seed back ratio">
+                                <div class="bt-range-scale" id="bt-ratio-scale" aria-hidden="true">
+                                    <span>OFF</span><span>1x</span><span>2x</span><span>5x</span><span>10x</span><span>Forever</span>
+                                </div>
+                            </div>
+                            <span class="lock-pill" id="bt-ratio-lock" hidden></span>
+                        </div>
                         <div class="hint" id="bt-status" style="margin: 0;"></div>
                         <div>
                             <button type="button" class="toggle-button" id="bt-save" disabled>Save</button>
@@ -956,7 +1035,31 @@ hf download --repo-type dataset Salesforce/wikitext --local-dir wikitext --no-fo
             var saveButton = document.getElementById("bt-save");
             var statusEl = document.getElementById("bt-status");
             var noteEl = document.getElementById("bt-note");
+            var ratioSlider = document.getElementById("bt-ratio-slider");
+            var ratioTicks = document.querySelectorAll("#bt-ratio-scale span");
             var useLockEl = document.getElementById("bt-use-lock");
+            var ratioLockEl = document.getElementById("bt-ratio-lock");
+            var RATIOS = [0, 1, 2, 5, 10, -1];
+            var RATIO_LABELS = ["OFF (no post-download seeding)", "1x", "2x", "5x", "10x", "Forever"];
+
+            function fmtBytes(n) {
+                n = Number(n) || 0;
+                if (n >= 1073741824) return (n / 1073741824).toFixed(2) + " GB";
+                if (n >= 1048576) return (n / 1048576).toFixed(1) + " MB";
+                if (n >= 1024) return (n / 1024).toFixed(1) + " KB";
+                return n + " B";
+            }
+
+            function setRatioUi(index) {
+                ratioSlider.setAttribute("aria-valuetext", RATIO_LABELS[index] || "");
+                ratioTicks.forEach(function (el, i) {
+                    el.classList.toggle("is-active", i === index);
+                });
+            }
+
+            ratioSlider.addEventListener("input", function () {
+                setRatioUi(parseInt(ratioSlider.value, 10));
+            });
 
             function render(data) {
                 var stored = data.stored || {};
@@ -964,6 +1067,11 @@ hf download --repo-type dataset Salesforce/wikitext --local-dir wikitext --no-fo
                 var status = data.status || {};
                 var overrides = data.env_overrides || {};
                 useToggle.checked = !!(overrides.USE_BT ? eff.use_bt : stored.use_bt);
+                var activeRatio = overrides.BT_SEED_RATIO ? eff.seed_ratio : stored.seed_ratio;
+                var ratioIndex = RATIOS.indexOf(Number(activeRatio === undefined ? 0 : activeRatio));
+                if (ratioIndex < 0) ratioIndex = 0;
+                ratioSlider.value = String(ratioIndex);
+                setRatioUi(ratioIndex);
                 var reasons = {
                     libtorrent_missing: "libtorrent not installed (pip install 'olah[bt]')",
                     multi_worker: "multi-worker mode (BitTorrent is single-process only)",
@@ -981,17 +1089,35 @@ hf download --repo-type dataset Salesforce/wikitext --local-dir wikitext --no-fo
                 if (overrides.USE_BT) notes.push("use_bt is locked by the USE_BT environment variable");
                 if (overrides.BT_SEED_RATIO) notes.push("seed ratio is locked by the BT_SEED_RATIO environment variable");
                 if (!data.writable) notes.push("settings are read-only (bt-settings-writable=false)");
-                statusEl.textContent = state + " · active torrents: " + (status.torrents_active || 0) +
-                    " · uploaded: " + (status.uploaded_bytes || 0) + " B · downloaded: " + (status.downloaded_bytes || 0) + " B" +
-                    (notes.length ? " · " + notes.join("; ") : "");
-                var locked = !data.writable || !!overrides.USE_BT;
-                useToggle.disabled = locked;
-                saveButton.disabled = locked;
-                var lockReason = overrides.USE_BT
+                var lines = [state + " · active torrents: " + (status.torrents_active || 0) +
+                    " · uploaded: " + fmtBytes(status.uploaded_bytes) + " · downloaded: " + fmtBytes(status.downloaded_bytes)];
+                (status.jobs || []).forEach(function (j) {
+                    var bits = [j.state || "unknown"];
+                    if (j.origin) bits.push(j.origin + "-origin");
+                    if (typeof j.ratio === "number") bits.push("ratio " + j.ratio.toFixed(2));
+                    if (j.uploaded_bytes) bits.push("↑ " + fmtBytes(j.uploaded_bytes));
+                    if (j.downloaded_bytes) bits.push("↓ " + fmtBytes(j.downloaded_bytes));
+                    var label = (j.files && j.files.length) ? String(j.files[j.files.length - 1]).split("/").pop() : "";
+                    lines.push("• " + String(j.infohash || "").slice(0, 8) + (label ? " " + label : "") + " — " + bits.join(", "));
+                });
+                if (notes.length) lines.push(notes.join("; "));
+                statusEl.style.whiteSpace = "pre-line";
+                statusEl.textContent = lines.join("\n");
+                var useLocked = !data.writable || !!overrides.USE_BT;
+                var ratioLocked = !data.writable || !!overrides.BT_SEED_RATIO;
+                useToggle.disabled = useLocked;
+                ratioSlider.disabled = ratioLocked;
+                saveButton.disabled = useLocked || ratioLocked;
+                function setLockPill(el, reason) {
+                    el.hidden = !reason;
+                    el.textContent = reason || "";
+                }
+                setLockPill(useLockEl, overrides.USE_BT
                     ? "Locked by USE_BT env var (showing active value)"
-                    : (!data.writable ? "Locked: settings are read-only" : "");
-                useLockEl.hidden = !lockReason;
-                useLockEl.textContent = lockReason;
+                    : (!data.writable ? "Locked: settings are read-only" : ""));
+                setLockPill(ratioLockEl, overrides.BT_SEED_RATIO
+                    ? "Locked by BT_SEED_RATIO env var (showing active value)"
+                    : (!data.writable ? "Locked: settings are read-only" : ""));
                 noteEl.textContent = "";
             }
 
@@ -1002,6 +1128,7 @@ hf download --repo-type dataset Salesforce/wikitext --local-dir wikitext --no-fo
                     .catch(function () {
                         statusEl.textContent = "BitTorrent settings unavailable.";
                         useToggle.disabled = true;
+                        ratioSlider.disabled = true;
                         saveButton.disabled = true;
                     });
             }
@@ -1011,7 +1138,10 @@ hf download --repo-type dataset Salesforce/wikitext --local-dir wikitext --no-fo
                 fetch("/api/settings/bt", {
                     method: "POST",
                     headers: { "content-type": "application/json" },
-                    body: JSON.stringify({ use_bt: useToggle.checked })
+                    body: JSON.stringify({
+                        use_bt: useToggle.checked,
+                        seed_ratio: RATIOS[parseInt(ratioSlider.value, 10)]
+                    })
                 })
                     .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
                     .then(function (res) {

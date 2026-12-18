@@ -65,6 +65,9 @@ class FakeManager:
         if use_bt is not None:
             self._payload["stored"]["use_bt"] = use_bt
             self._payload["effective"]["use_bt"] = use_bt
+        if seed_ratio is not None:
+            self._payload["stored"]["seed_ratio"] = seed_ratio
+            self._payload["effective"]["seed_ratio"] = seed_ratio
         return dict(self._payload)
 
 
@@ -134,13 +137,18 @@ def test_post_seed_ratio_invalid_value_400():
     assert client.post("/api/settings/bt", json={"seed_ratio": True}).status_code == 400
 
 
-def test_post_seed_ratio_accepted_but_ignored_in_pr1():
-    """PR1: slider deferred -- seed_ratio is validated but NOT applied."""
+def test_post_seed_ratio_applies():
+    """PR2: seed_ratio is validated, applied, and echoed back."""
     manager = FakeManager()
     client = make_app(manager)
     r = client.post("/api/settings/bt", json={"seed_ratio": 5})
     assert r.status_code == 200
-    assert manager.applied == []  # ignored with a warning
+    assert r.json()["effective"]["seed_ratio"] == 5
+    assert manager.applied == [(None, 5)]
+
+    r2 = client.post("/api/settings/bt", json={"use_bt": True, "seed_ratio": -1})
+    assert r2.status_code == 200
+    assert manager.applied[-1] == (True, -1)
 
 
 def test_post_env_locked_field_400(monkeypatch):
