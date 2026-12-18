@@ -1,0 +1,1532 @@
+# coding=utf-8
+# Copyright 2024 XiaHan
+#
+# Use of this source code is governed by an MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT.
+
+"""Engine state-machine tests with fakes (no libtorrent needed).
+
+Covers: availability gating (missing extra, OLAH_BT_DISABLED), worker
+registry, owner lock between two managers, per-infohash child serialization
+(FIFO activate_next), interest refcounts, queued-child cancellation,
+stale-generation discard, and status payload shapes.
+"""
+
+import asyncio
+import hashlib
+import os
+import queue
+import sys
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+import olah.bt.engine as bt_engine  # noqa: E402
+from olah.bt.engine import BtManager, FetchChild, TorrentJob, TorrentJobState  # noqa: E402
+from olah.bt.models import BtFileContext, TorrentFile, TorrentListing  # noqa: E402
+from olah.bt import verify as bt_verify  # noqa: E402
+from olah.configs import OlahConfig  # noqa: E402
+
+COMMIT = "a" * 40
+SHA = "f" * 64
+
+
+def make_ctx(path="model.safetensors", sha=SHA):
+    return BtFileContext(
+        repo_type="models", org="org", repo="repo", commit=COMMIT,
+        file_path=path, file_size=100, expected_sha256=sha,
+    )
+
+
+def make_listing(infohash="1" * 40):
+    return TorrentListing(
+        source="pirateface", repo_type="models", repo_id="org/repo", revision=COMMIT,
+        infohash_v1=infohash,
+        magnet="magnet:?xt=urn:btih:" + infohash,
+        torrent_url="https://pirateface.co/api/torrents/" + infohash + ".torrent",
+        files=[TorrentFile(path="model.safetensors", size=100, sha256=SHA)],
+    )
+
+
+def make_manager(tmp_path, grace=0):
+    config = OlahConfig()
+    config.repos_path = str(tmp_path / "repos")
+    config.bt_data_path = str(tmp_path / "bt-data")
+    config.bt_worker_grace = grace
+    return BtManager(config)
+
+
+# ---------------------------------------------------------------------------
+# Availability gating
+# ---------------------------------------------------------------------------
+
+def test_start_without_libtorrent_reports_missing(tmp_path, monkeypatch):
+    # Hermetic: force the availability check False even when libtorrent is
+    # installed, so the missing-extra path is exercised deterministically.
+    monkeypatch.setattr(bt_engine, "libtorrent_available", lambda: False)
+    manager = make_manager(tmp_path)
+
+    async def run():
+        await manager.start()
+        try:
+            assert manager.is_available() is False
+            assert manager.unavailable_reason() == "libtorrent_missing"
+            # No session thread, no owner lock taken.
+            assert manager._thread is None
+            assert manager._owner_fh is None
+        finally:
+            await manager.shutdown()
+
+    asyncio.run(run())
+
+
+def test_start_invalid_use_bt_fails_before_resources(tmp_path, monkeypatch):
+    monkeypatch.setenv("USE_BT", "garbage")
+    monkeypatch.delenv("BT_SEED_RATIO", raising=False)
+    manager = make_manager(tmp_path)
+
+    async def run():
+        with pytest.raises(ValueError, match="USE_BT"):
+            await manager.start()
+        # Nothing created before validation: no bt-data dir, no worker file,
+        # no thread, no owner lock.
+        assert not (tmp_path / "bt-data").exists()
+        assert manager._thread is None
+        assert manager._owner_fh is None
+        assert manager._started is False
+
+    asyncio.run(run())
+
+
+def test_start_invalid_seed_ratio_ignored_with_warning_pr1(tmp_path, monkeypatch):
+    """PR1 scope: BT_SEED_RATIO is accepted-but-ignored, so an invalid value
+    warns but must not fail startup (strict validation lands in PR2)."""
+    monkeypatch.setenv("USE_BT", "true")
+    monkeypatch.setenv("BT_SEED_RATIO", "garbage")
+    import olah.bt.settings as bt_settings
+    import olah.bt.engine as eng
+
+    warnings_seen = []
+    monkeypatch.setattr(bt_settings, "logger", SimpleNamespace(warning=warnings_seen.append))
+    monkeypatch.setattr(eng, "libtorrent_available", lambda: True)
+    monkeypatch.setattr(eng.BtManager, "_session_main", lambda self: None)
+    manager = make_manager(tmp_path)
+
+    async def run():
+        await manager.start()
+        try:
+            assert manager.is_available() is True
+            assert any("BT_SEED_RATIO" in w for w in warnings_seen)
+        finally:
+            await manager.shutdown()
+
+    asyncio.run(run())
+
+
+def test_start_valid_env_passes_and_api_reflects_it(tmp_path, monkeypatch):
+    monkeypatch.setenv("USE_BT", "true")
+    monkeypatch.setenv("BT_SEED_RATIO", "5")
+    import olah.bt.engine as eng
+
+    monkeypatch.setattr(eng, "libtorrent_available", lambda: True)
+    monkeypatch.setattr(eng.BtManager, "_session_main", lambda self: None)
+    manager = make_manager(tmp_path)
+
+    async def run():
+        await manager.start()
+        try:
+            assert manager.is_available() is True
+            # GET /api/settings/bt must reflect the validated env, never 500.
+            status = manager.api_status()
+            assert status["effective"] == {"use_bt": True, "seed_ratio": 5}
+            assert status["env_overrides"] == {"USE_BT": True, "BT_SEED_RATIO": True}
+        finally:
+            await manager.shutdown()
+
+    asyncio.run(run())
+
+
+def test_start_disabled_env_reports_multi_worker(tmp_path, monkeypatch):
+    monkeypatch.setenv("OLAH_BT_DISABLED", "1")
+    import olah.bt.engine as eng
+
+    orig = eng.libtorrent_available
+    eng.libtorrent_available = lambda: True
+    try:
+        manager = make_manager(tmp_path)
+
+        async def run():
+            await manager.start()
+            try:
+                assert manager.unavailable_reason() == "multi_worker"
+            finally:
+                await manager.shutdown()
+
+        asyncio.run(run())
+    finally:
+        eng.libtorrent_available = orig
+
+
+def test_start_default_off_creates_no_resources(tmp_path, monkeypatch):
+    """P1-8c: default-off startup must not create any BT resource, delay
+    startup, or open a session; reading GET /api/settings/bt must not start it."""
+    monkeypatch.delenv("USE_BT", raising=False)
+    monkeypatch.delenv("BT_SEED_RATIO", raising=False)
+    monkeypatch.setattr(bt_engine, "libtorrent_available", lambda: True)
+    # Safety net if the idle gate regresses: never open a real session.
+    monkeypatch.setattr(BtManager, "_session_main", _fake_session_main)
+    manager = make_manager(tmp_path, grace=5)
+
+    async def run():
+        before = {t.name for t in threading.enumerate()}
+        t0 = time.monotonic()
+        await manager.start()
+        elapsed = time.monotonic() - t0
+        try:
+            assert manager.is_available() is False
+            # Deliberately idle, distinct from fault reasons.
+            assert manager.unavailable_reason() == "disabled"
+            assert manager._started is False
+            assert manager._thread is None
+            assert manager._owner_fh is None
+            assert manager._loop is None
+            assert manager.providers == {}
+            assert manager.seeder is None
+            assert not (tmp_path / "bt-data").exists()
+            new_bt_threads = [
+                t.name for t in threading.enumerate()
+                if t.name.startswith("olah-bt-") and t.name not in before
+            ]
+            assert not new_bt_threads, new_bt_threads
+            # No bt_worker_grace sleep on the default-off path.
+            assert elapsed < 2.0
+            # GET /api/settings/bt payload must not spawn the engine.
+            status = manager.api_status()
+            assert status["available"] is False
+            assert status["unavailable_reason"] == "disabled"
+            assert manager._started is False
+            assert not (tmp_path / "bt-data").exists()
+        finally:
+            await manager.shutdown()
+
+    asyncio.run(run())
+
+
+def test_enable_after_default_off_lazily_starts_and_acquires(tmp_path, monkeypatch):
+    """P1-8c: enabling via the settings POST after a default-off startup must
+    lazily run the full init path (dirs, providers, worker registry, owner
+    lock, session) and make acquisition work; disable/enable again still works
+    (P0-5)."""
+    monkeypatch.delenv("USE_BT", raising=False)
+    monkeypatch.delenv("BT_SEED_RATIO", raising=False)
+    monkeypatch.setattr(bt_engine, "libtorrent_available", lambda: True)
+    monkeypatch.setattr(BtManager, "_session_main", _fake_session_main)
+    manager = make_manager(tmp_path, grace=0)
+
+    async def run():
+        await manager.start()
+        assert manager.unavailable_reason() == "disabled"
+        assert not (tmp_path / "bt-data").exists()
+
+        ctx = make_ctx()
+        calls = []
+
+        class FakeProvider:
+            async def resolve(self, client, c):
+                calls.append(c)
+                return None
+
+        status = await manager.apply_settings(True, None)
+        try:
+            assert status["available"] is True
+            assert status["unavailable_reason"] is None
+            assert manager._started is True
+            assert manager._engine_alive() is True
+            assert set(manager.providers) == {"pirateface", "openface"}
+            assert (tmp_path / "bt-data" / "workers").is_dir()
+            assert manager._owner_fh is not None
+
+            # Acquisition path is live: trigger_acquisition reaches providers.
+            manager._providers = {"pirateface": FakeProvider()}
+            manager.trigger_acquisition(ctx)
+            await asyncio.sleep(0.2)
+            assert calls == [ctx]
+
+            # Toggle off (P0-5), then on again.
+            status = await manager.apply_settings(False, None)
+            assert status["unavailable_reason"] == "disabled"
+            assert manager._engine_alive() is False
+
+            status = await manager.apply_settings(True, None)
+            assert status["available"] is True
+            assert manager._engine_alive() is True
+        finally:
+            await manager.shutdown()
+
+    asyncio.run(run())
+
+
+def test_start_use_bt_true_ratio_zero_still_starts(tmp_path, monkeypatch):
+    """P1-8c: seed ratio 0 with use_bt=true still uses BT fetches (only
+    seeding stays off), so the engine must start."""
+    monkeypatch.setenv("USE_BT", "true")
+    monkeypatch.setenv("BT_SEED_RATIO", "0")
+    monkeypatch.setattr(bt_engine, "libtorrent_available", lambda: True)
+    monkeypatch.setattr(BtManager, "_session_main", _fake_session_main)
+    manager = make_manager(tmp_path, grace=0)
+
+    async def run():
+        await manager.start()
+        try:
+            assert manager.is_available() is True
+            assert (tmp_path / "bt-data").is_dir()
+            assert manager._engine_alive() is True
+        finally:
+            await manager.shutdown()
+
+    asyncio.run(run())
+
+
+def test_start_invalid_ratio_warns_but_bt_stays_idle(tmp_path, monkeypatch):
+    """P1-4 ordering + P1-8c: env is parsed (invalid BT_SEED_RATIO warns on
+    PR1) before the default-off idle gate; no resources are created either
+    way. PR2 makes the ratio strict and fails startup instead."""
+    monkeypatch.setenv("USE_BT", "false")
+    monkeypatch.setenv("BT_SEED_RATIO", "garbage")
+    import olah.bt.settings as bt_settings
+
+    warnings_seen = []
+    monkeypatch.setattr(bt_settings, "logger", SimpleNamespace(warning=warnings_seen.append))
+    monkeypatch.setattr(bt_engine, "libtorrent_available", lambda: True)
+    monkeypatch.setattr(BtManager, "_session_main", _fake_session_main)
+    manager = make_manager(tmp_path)
+
+    async def run():
+        await manager.start()
+        try:
+            assert any("BT_SEED_RATIO" in w for w in warnings_seen)
+            assert manager.unavailable_reason() == "disabled"
+            assert manager._started is False
+            assert manager._thread is None
+            assert not (tmp_path / "bt-data").exists()
+        finally:
+            await manager.shutdown()
+
+    asyncio.run(run())
+
+
+# ---------------------------------------------------------------------------
+# Provider wiring (P0-1 regression: per-call factory raised ImportError)
+# ---------------------------------------------------------------------------
+
+def test_start_builds_providers_once(tmp_path, monkeypatch):
+    import olah.bt.engine as eng
+    from olah.bt.catalogs import OpenFaceProvider, PirateFaceProvider
+
+    monkeypatch.setenv("USE_BT", "true")
+    monkeypatch.setattr(eng, "libtorrent_available", lambda: True)
+    # No real libtorrent session in tests: the thread body is irrelevant here.
+    monkeypatch.setattr(eng.BtManager, "_session_main", lambda self: None)
+    manager = make_manager(tmp_path)
+
+    async def run():
+        await manager.start()
+        try:
+            assert manager.is_available() is True
+            assert set(manager.providers) == {"pirateface", "openface"}
+            assert isinstance(manager.providers["pirateface"], PirateFaceProvider)
+            assert isinstance(manager.providers["openface"], OpenFaceProvider)
+        finally:
+            await manager.shutdown()
+
+    asyncio.run(run())
+
+
+def test_enqueue_fetch_uses_manager_providers(tmp_path):
+    manager = make_manager(tmp_path)
+    ctx = make_ctx()
+    calls = []
+
+    class FakeProvider:
+        async def resolve(self, client, c):
+            calls.append(c)
+            return None
+
+    manager._providers = {"pirateface": FakeProvider()}
+
+    async def run():
+        manager._loop = asyncio.get_running_loop()
+        manager._http = object()  # only asserted non-None; fake provider ignores it
+        # Previously raised ImportError (build_providers did not exist).
+        await manager._enqueue_fetch(ctx, generation=1)
+
+    asyncio.run(run())
+    assert calls == [ctx]
+
+
+# ---------------------------------------------------------------------------
+# Worker registry + owner lock
+# ---------------------------------------------------------------------------
+
+def test_fresh_worker_counting(tmp_path):
+    bt_dir = tmp_path / "bt-data"
+    workers = bt_dir / "workers"
+    workers.mkdir(parents=True)
+    # No workers registered.
+    assert BtManager._fresh_workers(str(bt_dir)) == 0
+    # Fresh file.
+    (workers / "w1.json").write_text("{}")
+    assert BtManager._fresh_workers(str(bt_dir)) == 1
+    # Stale file (aged > 300s) is removed, not counted.
+    old = workers / "old.json"
+    old.write_text("{}")
+    stale_ts = __import__("time").time() - 400
+    os.utime(old, (stale_ts, stale_ts))
+    assert BtManager._fresh_workers(str(bt_dir)) == 1
+    assert not old.exists()
+
+
+def test_owner_lock_second_manager_refused(tmp_path, monkeypatch):
+    import olah.bt.engine as eng
+
+    monkeypatch.setenv("USE_BT", "true")
+    orig = eng.libtorrent_available
+    eng.libtorrent_available = lambda: True
+    try:
+        first = make_manager(tmp_path)
+
+        async def run():
+            await first.start()
+            try:
+                assert first.is_available() is True
+                second = make_manager(tmp_path)
+                # Isolate the owner lock: the registry check runs first and
+                # this manager's own registration makes 2 fresh workers.
+                second._only_fresh_worker = lambda: True
+                await second.start()
+                try:
+                    assert second.unavailable_reason() == "owner_lock"
+                    assert second._owner_fh is None
+                finally:
+                    await second.shutdown()
+            finally:
+                await first.shutdown()
+            # Owner lock released: a fresh manager can take it now.
+            third = make_manager(tmp_path)
+
+            async def r2():
+                await third.start()
+                try:
+                    assert third.is_available() is True
+                finally:
+                    await third.shutdown()
+
+            await r2()
+
+        asyncio.run(run())
+    finally:
+        eng.libtorrent_available = orig
+
+
+# ---------------------------------------------------------------------------
+# Child lifecycle (pure state, fakes for the libtorrent parts)
+# ---------------------------------------------------------------------------
+
+def _job_with_children(infohash="1" * 40):
+    job = TorrentJob(infohash, make_listing(infohash), b"torrent-bytes")
+    c1 = FetchChild(make_ctx("one.bin"), job.listing, b"", generation=0)
+    c2 = FetchChild(make_ctx("two.bin"), job.listing, b"", generation=0)
+    c1.file_index = 0
+    c2.file_index = 1
+    job.children.append(c1)
+    job.children.append(c2)
+    return job, c1, c2
+
+
+def test_finish_child_refcounts_and_fifo_enqueue(tmp_path):
+    manager = make_manager(tmp_path)
+    job, c1, c2 = _job_with_children()
+    manager._torrent_jobs[job.infohash_v1] = job
+    manager._interest[c1.ctx.dedup_key()] = 1
+
+    job.active = c1
+    manager._finish_child(job, c1, ok=True)
+
+    assert job.active is None
+    assert c1.ctx.dedup_key() not in manager._interest
+    assert job.state == TorrentJobState.ADDING
+    # FIFO: an activate_next command was enqueued for the next child.
+    kind, infohash = manager._cmd_queue.get_nowait()
+    assert (kind, infohash) == ("activate_next", job.infohash_v1)
+
+
+def test_finish_child_last_interest_removed(tmp_path):
+    manager = make_manager(tmp_path)
+    job = TorrentJob("2" * 40, make_listing("2" * 40), b"")
+    child = FetchChild(make_ctx(), job.listing, b"", generation=0)
+    job.active = child
+    manager._interest[child.ctx.dedup_key()] = 2  # two clients interested
+    manager._finish_child(job, child, ok=False)
+    assert manager._interest[child.ctx.dedup_key()] == 1
+    manager._finish_child(job, child, ok=False)  # idempotent per child
+    assert child.ctx.dedup_key() not in manager._interest
+
+
+def test_cancel_child_by_key_removes_queued_child(tmp_path):
+    manager = make_manager(tmp_path)
+    job, c1, c2 = _job_with_children()
+    manager._torrent_jobs[job.infohash_v1] = job
+    manager._interest[c1.ctx.dedup_key()] = 1
+    manager._interest[c2.ctx.dedup_key()] = 1
+
+    # Queued (not active) child cancelled: removed from queue + interest.
+    manager._cancel_child_by_key(None, None, c2.ctx.dedup_key(), 0)
+    assert len(job.children) == 1
+    assert c2.ctx.dedup_key() not in manager._interest
+
+
+class _RemoveSession:
+    """Session stand-in recording remove_torrent calls (no libtorrent)."""
+
+    def __init__(self):
+        self.removed = []
+
+    def remove_torrent(self, handle):
+        self.removed.append(handle)
+
+
+def test_child_done_retires_finished_job(tmp_path):
+    """P2-2: the last child's success must retire the job, not leak it.
+
+    The activate_next-idle retirement path never fires for the final child
+    (no wake is queued), so success must retire the job itself or
+    _torrent_jobs grows unboundedly and status inflates.
+    """
+    manager = make_manager(tmp_path)
+    job = TorrentJob("3" * 40, make_listing("3" * 40), b"")
+    child = FetchChild(make_ctx(), job.listing, b"", generation=0)
+    job.active = child
+    manager._torrent_jobs[job.infohash_v1] = job
+    manager._interest[child.ctx.dedup_key()] = 1
+
+    assert manager._handle_command(None, None, ("child_done", job.infohash_v1, child)) is True
+
+    assert job.infohash_v1 not in manager._torrent_jobs
+    assert manager.status()["torrents_active"] == 0
+    assert manager.status()["jobs"] == []
+
+
+def test_failed_child_retires_empty_job(tmp_path):
+    """P2-2: timeout/error failure of the last child retires the job and
+    leaves no stale handle in the session."""
+    manager = make_manager(tmp_path)
+    job = TorrentJob("4" * 40, make_listing("4" * 40), b"")
+    child = FetchChild(make_ctx(), job.listing, b"", generation=0)
+    job.active = child
+    handle = object()  # live fetch handle
+    job.handle = handle
+    manager._torrent_jobs[job.infohash_v1] = job
+    manager._interest[child.ctx.dedup_key()] = 1
+    session = _RemoveSession()
+
+    manager._fail_child(session, job, child, "torrent error")
+
+    assert session.removed == [handle]  # handle removed, none left stale
+    assert job.handle is None
+    assert job.infohash_v1 not in manager._torrent_jobs
+    assert manager.status()["torrents_active"] == 0
+
+
+def test_sha_mismatch_child_retires_empty_job(tmp_path):
+    """P2-2: a SHA-mismatched last child leaves no empty job behind."""
+    manager = make_manager(tmp_path)
+    job = TorrentJob("5" * 40, make_listing("5" * 40), b"")
+    child = FetchChild(make_ctx(), job.listing, b"", generation=0)
+    job.active = child
+    manager._torrent_jobs[job.infohash_v1] = job
+    manager._interest[child.ctx.dedup_key()] = 1
+
+    manager._handle_sha_mismatch(_RemoveSession(), None, job, child, "sha mismatch")
+
+    assert job.infohash_v1 not in manager._torrent_jobs
+    assert child.ctx.dedup_key() not in manager._interest
+    assert manager.status()["torrents_active"] == 0
+
+
+def _verified_entry(manager, infohash, ctx):
+    """A verified manifest on disk plus the matching _verified entry."""
+    path = manager.verified_manifest_path(infohash, ctx)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write("{}")
+    return {"manifest_path": path, "infohash_v1": infohash, "manifest": {}}
+
+
+def test_sha_mismatch_keeps_verified_sibling(tmp_path):
+    """P2-3: one bad file must not delete a verified sibling's data."""
+    manager = make_manager(tmp_path)
+    ih = "5" * 40
+    job = TorrentJob(ih, make_listing(ih), b"")
+    bad = FetchChild(make_ctx("a.bin"), job.listing, b"", generation=0)
+    good = FetchChild(make_ctx("b.bin"), job.listing, b"", generation=0)
+    job.active = bad
+    manager._torrent_jobs[ih] = job
+    manager._interest[bad.ctx.dedup_key()] = 1
+    data_dir = manager.torrents_dir(ih)
+    os.makedirs(data_dir, exist_ok=True)
+    open(os.path.join(data_dir, "a.bin"), "w").close()
+    open(os.path.join(data_dir, "b.bin"), "w").close()
+    manager._verified[good.ctx.dedup_key()] = _verified_entry(manager, ih, good.ctx)
+
+    manager._handle_sha_mismatch(_RemoveSession(), None, job, bad, "sha mismatch")
+
+    # Offending file + its manifest are gone; sibling file, manifest and
+    # verified entry survive.
+    assert not os.path.exists(os.path.join(data_dir, "a.bin"))
+    assert not os.path.exists(manager.verified_manifest_path(ih, bad.ctx))
+    assert os.path.exists(os.path.join(data_dir, "b.bin"))
+    assert os.path.exists(manager.verified_manifest_path(ih, good.ctx))
+    assert manager._verified[good.ctx.dedup_key()]["infohash_v1"] == ih
+    assert bad.ctx.dedup_key() not in manager._interest
+
+
+def test_sha_mismatch_prunes_only_empty_dirs(tmp_path):
+    """P2-3: the failed file's empty dirs go; sibling data stays."""
+    manager = make_manager(tmp_path)
+    ih = "5" * 40
+    job = TorrentJob(ih, make_listing(ih), b"")
+    bad = FetchChild(make_ctx("sub/dir/a.bin"), job.listing, b"", generation=0)
+    good = FetchChild(make_ctx("b.bin"), job.listing, b"", generation=0)
+    job.active = bad
+    manager._torrent_jobs[ih] = job
+    manager._interest[bad.ctx.dedup_key()] = 1
+    data_dir = manager.torrents_dir(ih)
+    os.makedirs(os.path.join(data_dir, "sub", "dir"), exist_ok=True)
+    open(os.path.join(data_dir, "sub", "dir", "a.bin"), "w").close()
+    open(os.path.join(data_dir, "b.bin"), "w").close()
+    manager._verified[good.ctx.dedup_key()] = _verified_entry(manager, ih, good.ctx)
+
+    manager._handle_sha_mismatch(_RemoveSession(), None, job, bad, "sha mismatch")
+
+    assert not os.path.exists(os.path.join(data_dir, "sub"))
+    assert os.path.exists(os.path.join(data_dir, "b.bin"))
+    assert os.path.exists(data_dir)
+
+
+def test_sha_mismatch_cleans_dir_without_live_state(tmp_path):
+    """P2-3: with no verified siblings, whole-dir cleanup still happens."""
+    manager = make_manager(tmp_path)
+    ih = "5" * 40
+    job = TorrentJob(ih, make_listing(ih), b"")
+    child = FetchChild(make_ctx("a.bin"), job.listing, b"", generation=0)
+    job.active = child
+    manager._torrent_jobs[ih] = job
+    manager._interest[child.ctx.dedup_key()] = 1
+    data_dir = manager.torrents_dir(ih)
+    os.makedirs(data_dir, exist_ok=True)
+    open(os.path.join(data_dir, "a.bin"), "w").close()
+
+    manager._handle_sha_mismatch(_RemoveSession(), None, job, child, "sha mismatch")
+
+    assert not os.path.exists(data_dir)
+    assert ih not in manager._torrent_jobs
+
+
+def test_job_with_queued_sibling_not_retired(tmp_path):
+    """P2-2: retirement must not fire while queued work remains."""
+    manager = make_manager(tmp_path)
+    job, c1, c2 = _job_with_children()
+    manager._torrent_jobs[job.infohash_v1] = job
+    manager._interest[c1.ctx.dedup_key()] = 1
+    manager._interest[c2.ctx.dedup_key()] = 1
+    job.children.remove(c1)  # c1 is active, not queued
+    job.active = c1
+
+    manager._finish_child(job, c1, ok=True)
+
+    assert manager._torrent_jobs.get(job.infohash_v1) is job
+    assert job.state == TorrentJobState.ADDING
+    assert list(job.children) == [c2]
+
+
+class _CycleSession:
+    """Session stand-in for full start/finish cycles (no libtorrent)."""
+
+    def __init__(self):
+        self.added = []
+        self.removed = []
+
+    def add_torrent(self, atp):
+        self.added.append(atp)
+        return SimpleNamespace(
+            torrent_file=lambda: (_ for _ in ()).throw(RuntimeError("no metadata")),
+            file_priority=lambda i, p: None,
+            resume=lambda: None,
+            status=lambda: SimpleNamespace(total_payload_download=0),
+        )
+
+    def remove_torrent(self, handle):
+        self.removed.append(handle)
+
+
+class _CycleLt:
+    torrent_flags = SimpleNamespace(paused=1, auto_managed=2, seed_mode=4)
+
+    @staticmethod
+    def add_torrent_params():
+        return SimpleNamespace(ti=None, save_path=None, flags=0)
+
+    @staticmethod
+    def torrent_info(data):
+        return SimpleNamespace(files=lambda: SimpleNamespace(num_files=lambda: 1))
+
+
+def test_repeated_cycles_do_not_grow_job_registry(tmp_path):
+    """P2-2: repeated fetch/verify cycles must not accumulate empty jobs."""
+    manager = make_manager(tmp_path)
+    session, lt = _CycleSession(), _CycleLt()
+    infohash = "6" * 40
+    for _ in range(3):
+        ctx = make_ctx()
+        manager._start_child(
+            session, lt, infohash, make_listing(infohash), b"t", ctx, 0, "model.safetensors", 0
+        )
+        job = manager._torrent_jobs.get(infohash)
+        assert job is not None and job.handle is not None
+        # Faithful success tail: the handle is removed (as _on_resume_data
+        # does) before verification completes with child_done.
+        session.remove_torrent(job.handle)
+        job.handle = None
+        assert manager._handle_command(session, lt, ("child_done", infohash, job.active)) is True
+        assert infohash not in manager._torrent_jobs
+
+    assert manager._torrent_jobs == {}
+    assert manager._interest == {}
+    assert manager.status()["torrents_active"] == 0
+
+
+def test_enqueue_command_generation_mismatch_discards(tmp_path):
+    manager = make_manager(tmp_path)
+    manager._loop = asyncio.new_event_loop()
+    try:
+        future = manager._loop.create_future()
+        listing = make_listing()
+        ctx = make_ctx()
+        cmd = ("enqueue", 999, "1" * 40, listing, b"t", ctx, 0, None, future)
+        # Stale generation: future resolves None, no child started.
+        started = []
+        manager._start_child = lambda *a, **k: started.append(a)
+        assert manager._handle_command(None, None, cmd) is True
+        # Resolve the future via the loop to inspect it.
+        manager._loop.run_until_complete(asyncio.sleep(0))
+        assert started == []
+    finally:
+        manager._loop.close()
+
+
+def test_enqueue_command_active_child_starts(tmp_path):
+    manager = make_manager(tmp_path)
+    manager._loop = asyncio.new_event_loop()
+    try:
+        future = manager._loop.create_future()
+        listing = make_listing()
+        ctx = make_ctx()
+        cmd = ("enqueue", 0, "1" * 40, listing, b"t", ctx, 0, "org--repo@abc/model.safetensors", future)
+        started = []
+        manager._start_child = lambda *a, **k: started.append(a)
+        manager._handle_command(None, None, cmd)
+        assert len(started) == 1
+    finally:
+        manager._loop.close()
+
+
+def test_status_shape(tmp_path):
+    manager = make_manager(tmp_path)
+    job, c1, _ = _job_with_children()
+    job.children.remove(c1)
+    job.active = c1
+    manager._torrent_jobs[job.infohash_v1] = job
+    status = manager.status()
+    assert status["torrents_active"] == 1
+    assert status["jobs"][0]["infohash"] == "1" * 40
+    assert status["jobs"][0]["files"] == ["one.bin", "two.bin"]
+    api = manager.api_status()
+    assert api["status"]["torrents_active"] == 1
+    assert api["valid_seed_ratios"] == [0, 1, 2, 5, 10, -1]
+    assert "writable" in api and "available" in api
+
+
+def test_status_normalizes_job_states(tmp_path):
+    manager = make_manager(tmp_path)
+    job, c1, _ = _job_with_children()
+    job.children.remove(c1)
+    job.active = c1
+    manager._torrent_jobs[job.infohash_v1] = job
+    cases = {
+        TorrentJobState.ADDING: "fetching",
+        TorrentJobState.FETCHING: "fetching",
+        TorrentJobState.VERIFYING: "verifying",
+        TorrentJobState.FLUSHING: "verifying",
+        TorrentJobState.SAVING_RESUME: "verifying",
+        TorrentJobState.REMOVING: "verifying",
+        TorrentJobState.DONE: "verified_warm",
+        TorrentJobState.FAILED: "failed",
+    }
+    for internal, api_name in cases.items():
+        job.state = internal
+        assert manager.status()["jobs"][0]["state"] == api_name
+
+
+def test_status_does_not_walk_filesystem(tmp_path, monkeypatch):
+    """GET /api/settings/bt stays a pure in-memory read (no folder walk)."""
+    manager = make_manager(tmp_path)
+
+    def boom(self):
+        raise AssertionError("status() must not walk the filesystem")
+
+    monkeypatch.setattr(BtManager, "_bt_data_size", boom)
+    with manager._state_lock:
+        manager._bt_data_bytes = 12345
+    assert manager.status()["bt_data_bytes"] == 12345
+    assert manager.api_status()["status"]["bt_data_bytes"] == 12345
+
+
+def test_refresh_bt_data_bytes_reads_disk(tmp_path):
+    """The session-thread helper caches the walked size for status()."""
+    manager = make_manager(tmp_path)
+    data_dir = Path(manager.bt_data_path) / "torrents" / ("1" * 40)
+    data_dir.mkdir(parents=True)
+    (data_dir / "model.bin").write_bytes(b"x" * 4096)
+    manager._refresh_bt_data_bytes()
+    assert manager.status()["bt_data_bytes"] == 4096
+
+
+def test_negative_cache_exact_key(tmp_path):
+    manager = make_manager(tmp_path)
+    listing = make_listing()
+    ctx = make_ctx()
+
+    async def run():
+        await manager._negative_cache_exact(listing, ctx)
+        from olah.bt.catalogs import NegativeCache
+
+        key = NegativeCache.key(listing.source, listing.infohash_v1, ctx)
+        assert await manager._exact_negative.get(key) is True
+
+    asyncio.run(run())
+
+
+# ---------------------------------------------------------------------------
+# Torrent path conventions (P0-2: fs.file_path is root-name-prefixed for
+# multi-file torrents; HF-relative paths strip the root dir)
+# ---------------------------------------------------------------------------
+
+ROOT_NAME = "org--repo@abc123def4"  # PirateFace/OpenFace multi-file layout
+
+
+class _FakeFileStorage:
+    def __init__(self, files):
+        # list of (path, size, flags) in torrent file-index order
+        self._files = files
+
+    def num_files(self):
+        return len(self._files)
+
+    def file_path(self, i):
+        return self._files[i][0]
+
+    def file_size(self, i):
+        return self._files[i][1]
+
+    def file_flags(self, i):
+        return self._files[i][2]
+
+
+class _FakeTorrentInfo:
+    def __init__(self, name, files):
+        self._name = name
+        self._fs = _FakeFileStorage(files)
+
+    def info_hash(self):
+        return "1" * 40
+
+    def info_hashes(self):
+        return SimpleNamespace(v1="1" * 40)
+
+    def files(self):
+        return self._fs
+
+    def name(self):
+        return self._name
+
+
+def _fake_torrent_info(monkeypatch, name, files):
+    lt = pytest.importorskip("libtorrent")
+    monkeypatch.setattr(lt, "torrent_info", lambda data: _FakeTorrentInfo(name, files))
+
+
+def test_prepare_torrent_matches_target_under_root_dir(tmp_path, monkeypatch):
+    # Multi-file torrent: file_path(i) is "<info.name>/<file>"; pads skipped.
+    _fake_torrent_info(
+        monkeypatch,
+        ROOT_NAME,
+        [
+            (".pad/0-524288", 524288, 1),
+            (ROOT_NAME + "/model.safetensors", 100, 0),
+        ],
+    )
+    manager = make_manager(tmp_path)
+    listing = make_listing()
+    ctx = make_ctx()
+
+    result = manager._prepare_torrent(listing, b"t", ctx)
+
+    assert result == ("1" * 40, 1, ROOT_NAME + "/model.safetensors")
+
+
+def test_prepare_torrent_single_file_no_strip(tmp_path, monkeypatch):
+    # Single-file torrent: file_path(i) == info.name is already HF-relative.
+    _fake_torrent_info(monkeypatch, "model.safetensors", [("model.safetensors", 100, 0)])
+    manager = make_manager(tmp_path)
+
+    result = manager._prepare_torrent(make_listing(), b"t", make_ctx())
+
+    assert result == ("1" * 40, 0, "model.safetensors")
+
+
+# ---------------------------------------------------------------------------
+# Hybrid torrent v1 infohash (real libtorrent): libtorrent 2.x info_hash() on
+# a hybrid v1+v2 torrent is v2-derived, not the v1 infohash the listing uses.
+# ---------------------------------------------------------------------------
+
+def _real_hybrid_torrent_bytes(tmp_path):
+    # 100-byte payload matches make_ctx/make_listing sizes; deterministic.
+    lt = pytest.importorskip("libtorrent")
+    payload = tmp_path / "hybrid-payload"
+    payload.mkdir()
+    (payload / "model.safetensors").write_bytes(b"x" * 100)
+    fs = lt.file_storage()
+    lt.add_files(fs, str(payload))
+    t = lt.create_torrent(fs, piece_size=16384)
+    lt.set_piece_hashes(t, str(tmp_path))
+    return bytes(lt.bencode(t.generate()))
+
+
+def test_prepare_torrent_hybrid_accepts_v1_infohash(tmp_path):
+    torrent_bytes = _real_hybrid_torrent_bytes(tmp_path)
+    lt = pytest.importorskip("libtorrent")
+    ti = lt.torrent_info(torrent_bytes)
+    v1 = str(ti.info_hashes().v1).lower()
+    # Premise: on a hybrid torrent info_hash() is NOT the v1 infohash.
+    assert str(ti.info_hash()).lower() != v1
+    manager = make_manager(tmp_path)
+
+    result = manager._prepare_torrent(make_listing(infohash=v1), torrent_bytes, make_ctx())
+
+    assert result == (v1, 0, "hybrid-payload/model.safetensors")
+
+
+def test_prepare_torrent_hybrid_mismatch_still_rejected(tmp_path):
+    torrent_bytes = _real_hybrid_torrent_bytes(tmp_path)
+    manager = make_manager(tmp_path)
+
+    with pytest.raises(ValueError, match="infohash mismatch"):
+        manager._prepare_torrent(make_listing(infohash="0" * 40), torrent_bytes, make_ctx())
+
+
+def test_job_key_from_handle_uses_v1_infohash(tmp_path):
+    torrent_bytes = _real_hybrid_torrent_bytes(tmp_path)
+    lt = pytest.importorskip("libtorrent")
+    ti = lt.torrent_info(torrent_bytes)
+    v1 = str(ti.info_hashes().v1).lower()
+    # torrent_info duck-types the handle surface used here (info_hash/info_hashes).
+    assert BtManager._job_key_from_handle(ti) == v1
+
+
+def test_hash_child_file_uses_torrent_root_disk_path(tmp_path):
+    manager = make_manager(tmp_path)
+    infohash = "1" * 40
+    payload = b"real-payload"
+    sha = hashlib.sha256(payload).hexdigest()
+    # libtorrent writes under the torrent root dir; a stale file at the bare
+    # HF-relative path must NOT be the one hashed.
+    real = Path(manager.torrents_dir(infohash)) / ROOT_NAME / "model.safetensors"
+    real.parent.mkdir(parents=True)
+    real.write_bytes(payload)
+    decoy = Path(manager.torrents_dir(infohash)) / "model.safetensors"
+    decoy.write_bytes(b"decoy")
+
+    job = TorrentJob(infohash, make_listing(infohash), b"t")
+    ctx = BtFileContext(
+        repo_type="models", org="org", repo="repo", commit=COMMIT,
+        file_path="model.safetensors", file_size=len(payload), expected_sha256=sha,
+    )
+    child = FetchChild(ctx, job.listing, b"t", generation=0)
+    child.file_index = 1
+    child.torrent_rel_path = ROOT_NAME + "/model.safetensors"
+
+    manifest = manager._hash_child_file(job, child)
+
+    assert manifest["validated_relative_path"] == ROOT_NAME + "/model.safetensors"
+    assert manifest["file_path"] == "model.safetensors"
+    assert manifest["whole_sha256"] == sha
+    assert manifest["file_size"] == len(payload)
+
+
+# ---------------------------------------------------------------------------
+# P0-1: verified downloads must survive verification (manifest write off-loop)
+# ---------------------------------------------------------------------------
+
+def _make_verified_child(tmp_path, infohash="1" * 40, payload=b"real-payload"):
+    """Manager + job + child whose on-disk file matches the expected SHA-256."""
+    manager = make_manager(tmp_path)
+    sha = hashlib.sha256(payload).hexdigest()
+    data_file = Path(manager.torrents_dir(infohash)) / ROOT_NAME / "model.safetensors"
+    data_file.parent.mkdir(parents=True)
+    data_file.write_bytes(payload)
+
+    job = TorrentJob(infohash, make_listing(infohash), b"t")
+    ctx = BtFileContext(
+        repo_type="models", org="org", repo="repo", commit=COMMIT,
+        file_path="model.safetensors", file_size=len(payload), expected_sha256=sha,
+    )
+    child = FetchChild(ctx, job.listing, b"t", generation=0)
+    child.file_index = 1
+    child.torrent_rel_path = ROOT_NAME + "/model.safetensors"
+    job.active = child
+    return manager, job, child, ctx, data_file
+
+
+def _run_with_loop(manager):
+    """Wire a real running event loop like a started manager does."""
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    manager._loop = loop
+    manager._thread = thread
+    return loop, thread
+
+
+def _stop_loop(loop, thread):
+    loop.call_soon_threadsafe(loop.stop)
+    thread.join(timeout=2)
+    loop.close()
+
+
+def test_verified_child_survives_verification(tmp_path):
+    manager, job, child, ctx, data_file = _make_verified_child(tmp_path)
+    loop, thread = _run_with_loop(manager)
+    try:
+        manager._finalize_child(job)
+        kind = manager._cmd_queue.get(timeout=5)[0]
+        assert kind == "child_done"
+    finally:
+        _stop_loop(loop, thread)
+
+    # Data file and manifest survive; _verified is indexed.
+    assert data_file.exists()
+    manifest_path = Path(manager.verified_manifest_path(job.infohash_v1, ctx))
+    assert manifest_path.exists()
+    entry = manager._verified[ctx.dedup_key()]
+    assert entry["manifest"]["whole_sha256"] == hashlib.sha256(b"real-payload").hexdigest()
+    assert entry["infohash_v1"] == job.infohash_v1
+    # No deletion / negative-cache command was ever queued.
+    kinds = []
+    while True:
+        try:
+            kinds.append(manager._cmd_queue.get_nowait()[0])
+        except queue.Empty:
+            break
+    assert "sha_mismatch" not in kinds
+
+
+def test_verification_does_not_block_event_loop(tmp_path, monkeypatch):
+    manager, job, child, ctx, data_file = _make_verified_child(tmp_path)
+    release = threading.Event()
+    write_started = threading.Event()
+    real_write = bt_verify.write_manifest_atomic
+
+    def slow_write(path, manifest):
+        write_started.set()
+        release.wait(timeout=10)
+        return real_write(path, manifest)
+
+    monkeypatch.setattr(bt_verify, "write_manifest_atomic", slow_write)
+    loop, thread = _run_with_loop(manager)
+    try:
+        manager._finalize_child(job)
+        assert write_started.wait(timeout=5)  # manifest write in flight
+        fired = threading.Event()
+        loop.call_soon_threadsafe(fired.set)
+        assert fired.wait(timeout=1.0), "event loop blocked while manifest write pending"
+        release.set()
+        kind = manager._cmd_queue.get(timeout=5)[0]
+        assert kind == "child_done"
+    finally:
+        _stop_loop(loop, thread)
+    assert ctx.dedup_key() in manager._verified
+
+
+def test_manifest_write_failure_keeps_verified_data(tmp_path, monkeypatch):
+    """A failed manifest write is transient: keep the SHA-verified data, no
+    delete, no negative cache."""
+    manager, job, child, ctx, data_file = _make_verified_child(tmp_path)
+
+    def broken_write(path, manifest):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(bt_verify, "write_manifest_atomic", broken_write)
+    loop, thread = _run_with_loop(manager)
+    try:
+        manager._finalize_child(job)
+        kind = manager._cmd_queue.get(timeout=5)[0]
+        assert kind == "child_failed"
+    finally:
+        _stop_loop(loop, thread)
+
+    assert data_file.exists()
+    assert not Path(manager.verified_manifest_path(job.infohash_v1, ctx)).exists()
+    assert ctx.dedup_key() not in manager._verified
+
+
+# ---------------------------------------------------------------------------
+# P0-3: repeated GETs must not re-resolve / re-hash; negative cache consulted
+# ---------------------------------------------------------------------------
+
+def _make_available(manager):
+    """Eligible _acquire context without starting a session."""
+    manager._set_available()
+    manager.settings.set(use_bt=True)
+
+
+def _seed_verified(manager, ctx, payload=b"x" * 100, infohash="2" * 40):
+    """Install a verified manifest + matching on-disk BT copy for ctx.
+
+    ``payload`` must hash to ``ctx.expected_sha256`` and match its size.
+    """
+    rel = "bundle/" + ctx.file_path
+    file_path = os.path.join(manager.torrents_dir(infohash), *rel.split("/"))
+    os.makedirs(os.path.dirname(file_path), exist_ok=True)
+    with open(file_path, "wb") as f:
+        f.write(payload)
+    manifest = bt_verify.build_manifest(
+        repo_type=ctx.repo_type,
+        repo_id=ctx.repo_id,
+        commit=ctx.commit,
+        file_path=ctx.file_path,
+        expected_sha256=ctx.expected_sha256,
+        infohash_v1=infohash,
+        torrent_file_index=0,
+        validated_relative_path=rel,
+        file_path_on_disk=file_path,
+        file_size=ctx.file_size,
+        block_size=64 * 1024 * 1024,
+    )
+    with manager._state_lock:
+        manager._verified[ctx.dedup_key()] = {
+            "manifest_path": "memory",
+            "infohash_v1": infohash,
+            "manifest": manifest,
+        }
+
+
+def _counting_provider(resolves, fetches=None, listing=None):
+    class FakeProvider:
+        async def resolve(self, client, c):
+            resolves.append(c)
+            return listing
+
+        async def fetch_torrent_bytes(self, client, l):
+            if fetches is not None:
+                fetches.append(l)
+            return b"torrent-bytes"
+
+    return FakeProvider()
+
+
+def test_acquire_short_circuits_on_verified_manifest(tmp_path):
+    manager = make_manager(tmp_path)
+    _make_available(manager)
+    payload = b"x" * 100
+    ctx = make_ctx(sha=hashlib.sha256(payload).hexdigest())
+    _seed_verified(manager, ctx, payload=payload)
+    resolves = []
+    manager._providers = {"pirateface": _counting_provider(resolves)}
+
+    async def run():
+        manager._loop = asyncio.get_running_loop()
+        manager._http = object()
+        await manager._acquire(ctx)
+        await manager._acquire(ctx)
+
+    asyncio.run(run())
+    # Previously fired catalog resolve (and a full re-hash warm) per GET.
+    assert resolves == []
+    assert ctx.dedup_key() not in manager._interest
+
+
+def test_acquire_returns_while_interest_active(tmp_path):
+    manager = make_manager(tmp_path)
+    _make_available(manager)
+    ctx = make_ctx()
+    resolves = []
+    manager._providers = {"pirateface": _counting_provider(resolves)}
+    manager._interest[ctx.dedup_key()] = 1
+
+    async def run():
+        manager._loop = asyncio.get_running_loop()
+        manager._http = object()
+        await manager._acquire(ctx)
+
+    asyncio.run(run())
+    assert resolves == []
+    # Refcount untouched: additional requests add no double-counted work.
+    assert manager._interest[ctx.dedup_key()] == 1
+
+
+def test_start_child_collapses_duplicate_children(tmp_path):
+    manager = make_manager(tmp_path)
+    listing = make_listing()
+    ctx = make_ctx()
+    job = TorrentJob(listing.infohash_v1, listing, b"torrent")
+    active = FetchChild(ctx, listing, b"torrent", generation=0)
+    active.file_index = 0
+    active.torrent_rel_path = ctx.file_path
+    job.active = active
+    manager._torrent_jobs[job.infohash_v1] = job
+    manager._interest[ctx.dedup_key()] = 1
+
+    # Duplicate enqueue for the same file (second racing GET): collapsed.
+    manager._start_child(
+        None, None, job.infohash_v1, listing, b"torrent", ctx, 0, ctx.file_path, generation=0
+    )
+    assert manager._interest[ctx.dedup_key()] == 1  # previously 2: stuck refcount
+    assert not job.children
+
+    # Queued duplicate (different file active) also collapses, no re-hash.
+    other = FetchChild(make_ctx("other.bin"), listing, b"torrent", generation=0)
+    other.file_index = 1
+    job.active = other
+    job.children.append(active)
+    manager._start_child(
+        None, None, job.infohash_v1, listing, b"torrent", ctx, 0, ctx.file_path, generation=0
+    )
+    assert len(job.children) == 1  # previously 2: duplicate child re-hashes
+
+
+def test_enqueue_fetch_skips_negative_cached_exact(tmp_path):
+    manager = make_manager(tmp_path)
+    ctx = make_ctx()
+    listing = make_listing()
+    resolves = []
+    fetches = []
+    manager._providers = {"pirateface": _counting_provider(resolves, fetches, listing)}
+
+    def _reject(*_a, **_k):
+        raise ValueError("infohash mismatch")
+
+    manager._prepare_torrent = _reject
+
+    async def run():
+        manager._loop = asyncio.get_running_loop()
+        manager._http = object()
+        # First call: prepare rejects -> exact tuple negative-cached.
+        await manager._enqueue_fetch(ctx, generation=1)
+        key = bt_engine.NegativeCache.key("pirateface", listing.infohash_v1, ctx)
+        assert await manager._exact_negative.get(key) is True
+        # Second call: resolve may run, but fetch/verify work must be skipped.
+        await manager._enqueue_fetch(ctx, generation=1)
+
+    asyncio.run(run())
+    assert resolves == [ctx, ctx]
+    # Previously fetched (and re-prepared) the torrent on every trigger.
+    assert fetches == [listing]
+
+
+# ---------------------------------------------------------------------------
+# Alert-handle matching: alerts carry fresh libtorrent wrapper objects, so
+# handle identity (``is``) never matches a stored handle. Jobs must be found
+# by infohash key instead (no libtorrent needed).
+# ---------------------------------------------------------------------------
+
+class _FakeInfoHash:
+    def __init__(self, value):
+        self._value = value
+
+    def __str__(self):
+        return self._value
+
+
+class _FakeHandle:
+    """Minimal torrent_handle: fresh instances are never identical (is False)."""
+
+    calls = []  # shared: alerts act on fresh wrappers, not the stored one
+
+    def __init__(self, infohash):
+        self._infohash = _FakeInfoHash(infohash)
+
+    def info_hash(self):
+        return self._infohash
+
+    def info_hashes(self):
+        return SimpleNamespace(v1=self._infohash)
+
+    def torrent_file(self):
+        raise RuntimeError("no metadata")
+
+    def file_priority(self, index, priority):
+        _FakeHandle.calls.append(("priority", index, priority))
+
+    def pause(self):
+        _FakeHandle.calls.append(("pause",))
+
+    def flush_cache(self):
+        _FakeHandle.calls.append(("flush",))
+
+    def save_resume_data(self):
+        _FakeHandle.calls.append(("save_resume",))
+
+
+class _FakeSession:
+    def __init__(self):
+        self.removed = []
+
+    def remove_torrent(self, handle):
+        self.removed.append(handle)
+
+
+class _FakeLt:
+    @staticmethod
+    def write_resume_data(params):
+        # Real libtorrent returns a dict-like entry, not bytes (2.1.3).
+        return {b"name": b"resume-entry"}
+
+    @staticmethod
+    def write_resume_data_buf(params):
+        return b"resume-bytes"
+
+
+def make_fetch_job(manager, infohash="a" * 40):
+    job = TorrentJob(infohash, make_listing(infohash), b"torrent-bytes")
+    job.state = TorrentJobState.FETCHING
+    job.active = FetchChild(make_ctx(), job.listing, b"torrent-bytes", 1)
+    manager._torrent_jobs[infohash] = job
+    return job
+
+
+def test_find_job_by_handle_matches_fresh_wrapper(tmp_path):
+    manager = make_manager(tmp_path)
+    job = make_fetch_job(manager)
+    job.handle = _FakeHandle("A" * 40)  # stored under mixed case, key is lower
+
+    # Same infohash, different wrapper object: must match (identity never does).
+    assert manager._find_job_by_handle(_FakeHandle("a" * 40)) is job
+    assert manager._find_job_by_handle(job.handle) is job
+    assert manager._find_job_by_handle(_FakeHandle("b" * 40)) is None
+    assert manager._find_job_by_handle(None) is None
+
+
+def test_alert_chain_advances_fetching_to_removed(tmp_path):
+    manager = make_manager(tmp_path)
+    job = make_fetch_job(manager)
+    finalized = []
+    manager._finalize_child = lambda j: finalized.append(j)
+    session = _FakeSession()
+    job.handle = _FakeHandle("a" * 40)
+    _FakeHandle.calls = []
+
+    # Each alert delivers a fresh wrapper object with equal infohash.
+    manager._on_torrent_finished(session, None, _FakeHandle("a" * 40))
+    assert job.state == TorrentJobState.FLUSHING
+    assert ("pause",) in _FakeHandle.calls
+    assert ("flush",) in _FakeHandle.calls
+
+    manager._on_cache_flushed(session, None, _FakeHandle("a" * 40))
+    assert job.state == TorrentJobState.SAVING_RESUME
+    assert ("save_resume",) in _FakeHandle.calls
+
+    manager._on_resume_data(session, _FakeLt(), _FakeHandle("a" * 40), None)
+    assert job.state == TorrentJobState.REMOVING
+    assert session.removed and job.handle is None
+    assert finalized == [job]
+    assert os.path.exists(manager.resume_path(job.infohash_v1))
+
+    # torrent_removed after the explicit removal: no crash, stays cleared.
+    manager._on_torrent_removed(_FakeHandle("a" * 40))
+    assert job.handle is None
+
+
+def test_on_resume_data_serializes_real_libtorrent_params(tmp_path):
+    # Regression: libtorrent 2.x write_resume_data returns a dict-like entry;
+    # bytes(entry) raised TypeError and killed resume persistence.
+    pytest.importorskip("libtorrent")
+    import libtorrent as lt
+
+    manager = make_manager(tmp_path)
+    job = make_fetch_job(manager)
+    job.state = TorrentJobState.SAVING_RESUME
+    finalized = []
+    manager._finalize_child = lambda j: finalized.append(j)
+    session = _FakeSession()
+    job.handle = _FakeHandle("a" * 40)
+
+    # Real add_torrent_params from a real torrent_info, like alert.params.
+    info = {
+        b"name": b"f.bin",
+        b"piece length": 16384,
+        b"length": 16384,
+        b"pieces": hashlib.sha1(b"x" * 16384).digest(),
+    }
+    tor = {b"announce": b"http://tracker.invalid/ann", b"info": info}
+    params = lt.add_torrent_params()
+    params.ti = lt.torrent_info(lt.bencode(tor))
+
+    manager._on_resume_data(session, lt, _FakeHandle("a" * 40), params)
+
+    assert finalized == [job]
+    assert session.removed
+    data = Path(manager.resume_path(job.infohash_v1)).read_bytes()
+    assert data
+    restored = lt.read_resume_data(data)
+    assert str(restored.ti.info_hashes().v1) == str(params.ti.info_hashes().v1)
+
+
+def test_torrent_error_fails_active_child(tmp_path):
+    manager = make_manager(tmp_path)
+    job = make_fetch_job(manager)
+    job.handle = _FakeHandle("a" * 40)
+    session = _FakeSession()
+
+    manager._on_torrent_error(session, _FakeHandle("a" * 40), "boom")
+
+    assert job.error == "boom"
+    assert job.state == TorrentJobState.FAILED
+    assert job.active is None
+    assert job.handle is None
+    assert session.removed == [job.handle] or len(session.removed) == 1
+
+
+# ---------------------------------------------------------------------------
+# P0-5: disable/enable toggle lifecycle (off must not kill the engine forever)
+# ---------------------------------------------------------------------------
+
+def _fake_session_main(self) -> None:
+    """Command-consuming stand-in for the real libtorrent session loop.
+
+    Consumes commands, resolves the disable future and exits on
+    disable/shutdown; other command futures are deliberately left
+    unresolved (the dead-consumer case the toggle fix must drain).
+    """
+    while True:
+        try:
+            cmd = self._cmd_queue.get(timeout=0.02)
+        except queue.Empty:
+            continue
+        if cmd[0] == "disable":
+            self._resolve_future(cmd[2], None)
+            return
+        if cmd[0] == "shutdown":
+            return
+
+
+def _toggle_manager(tmp_path, monkeypatch):
+    monkeypatch.setenv("USE_BT", "true")
+    monkeypatch.setattr(bt_engine, "libtorrent_available", lambda: True)
+    monkeypatch.setattr(BtManager, "_session_main", _fake_session_main)
+    return make_manager(tmp_path)
+
+
+def test_apply_settings_off_then_on_restores_engine(tmp_path, monkeypatch):
+    manager = _toggle_manager(tmp_path, monkeypatch)
+
+    async def run():
+        await manager.start()
+        try:
+            assert manager.is_available() is True
+            assert manager._engine_alive() is True
+
+            status = await manager.apply_settings(False, None)
+            assert status["available"] is False
+            assert status["unavailable_reason"] == "disabled"
+            assert manager._thread is None
+            assert manager._engine_alive() is False
+
+            status = await manager.apply_settings(True, None)
+            assert status["available"] is True
+            assert status["unavailable_reason"] is None
+            assert manager._engine_alive() is True
+        finally:
+            await manager.shutdown()
+
+    asyncio.run(run())
+
+
+def test_disable_resolves_pending_enqueue_future(tmp_path, monkeypatch):
+    manager = _toggle_manager(tmp_path, monkeypatch)
+
+    async def run():
+        await manager.start()
+        try:
+            loop = asyncio.get_running_loop()
+            future = loop.create_future()
+            assert manager._register_future(future) is True
+            manager._cmd_queue.put(
+                (
+                    "enqueue", manager._generation, "a" * 40, make_listing(), b"x",
+                    make_ctx(), 0, "model.safetensors", future,
+                )
+            )
+            await asyncio.sleep(0.1)  # the (fake) thread consumes and ignores it
+            await asyncio.wait_for(manager.apply_settings(False, None), 5)
+            # The pending request must resolve, not hang on the dead engine.
+            await asyncio.wait_for(future, 5)
+            assert future.exception() is None
+        finally:
+            await manager.shutdown()
+
+    asyncio.run(run())
+
+
+def test_register_future_resolves_when_engine_dead(tmp_path):
+    manager = make_manager(tmp_path)  # never started: no engine thread
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        manager._loop = loop
+        future = loop.create_future()
+        assert manager._register_future(future) is False
+        await asyncio.wait_for(future, 1)
+        assert future.exception() is None
+
+    asyncio.run(run())
+
+
+def test_enable_does_not_override_other_unavailability(tmp_path, monkeypatch):
+    manager = _toggle_manager(tmp_path, monkeypatch)
+
+    async def run():
+        await manager.start()
+        try:
+            dead = threading.Thread(target=lambda: None)
+            dead.start()
+            dead.join()
+            manager._thread = dead
+            manager._set_unavailable("multi_worker")
+
+            await manager.apply_settings(True, None)
+
+            assert manager.is_available() is False
+            assert manager.unavailable_reason() == "multi_worker"
+        finally:
+            await manager.shutdown()
+
+    asyncio.run(run())
