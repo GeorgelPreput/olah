@@ -18,7 +18,6 @@ import hashlib
 import json
 import os
 import re
-import threading
 from typing import Any, Dict, List, Optional, Tuple
 
 from olah.utils.logging import build_logger
@@ -63,11 +62,9 @@ def validate_relative_path(rel_path: str) -> str:
         raise PathSafetyError(f"backslash in path: {rel_path!r}")
     if rel_path.startswith("/") or rel_path.startswith("\\"):
         raise PathSafetyError(f"absolute path: {rel_path!r}")
-    # Windows drive / UNC prefix.
+    # Windows drive prefix.
     if len(rel_path) >= 2 and rel_path[1] == ":":
         raise PathSafetyError(f"drive prefix: {rel_path!r}")
-    if rel_path.startswith("//") or rel_path.startswith("\\\\"):
-        raise PathSafetyError(f"UNC path: {rel_path!r}")
     parts = rel_path.split("/")
     for part in parts:
         if part == "" :
@@ -249,11 +246,6 @@ def compute_file_digests(
     if cur_len > 0:
         block_digests.append(cur_block.hexdigest())
     return whole.hexdigest(), block_digests
-
-
-# A module-level lock serializing manifest (in)validation decisions that
-# combine stat + write; contention is negligible (per-manifest).
-_manifest_io_lock = threading.Lock()
 
 
 def build_manifest(

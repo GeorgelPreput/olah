@@ -10,7 +10,6 @@
 Deterministic: file/ TOML checks only, no Docker daemon or libtorrent needed.
 """
 
-import sys
 from pathlib import Path
 
 import toml

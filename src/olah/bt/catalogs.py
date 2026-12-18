@@ -14,11 +14,11 @@ a mismatched listing is not re-fetched on every request.
 """
 
 import asyncio
-import hashlib
+import json
 import os
 import time
-from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional
 from urllib.parse import quote, urlparse
 
 import httpx
@@ -204,7 +204,6 @@ class PirateFaceProvider(CatalogProvider):
             torrent_url=torrent_url,
             trackers=[quote(t, safe="") for t in trackers],
             files=files,
-            served_spec=entry.get("servedSpec"),
             subset=subset,
         )
 
@@ -394,10 +393,6 @@ class OpenFaceProvider(CatalogProvider):
             files=files,
             subset=subset,
         )
-        if listing.infohash_v1 is None and listing.infohash_v2:
-            # v1-only engine: derive the URL fallback for the v2 hash; the
-            # engine will reject magnet-only listings without a v1 hash.
-            return listing
         return listing
 
     async def resolve_repo(self, client: httpx.AsyncClient, repo_type: str, repo_id: str, commit: str) -> List[TorrentListing]:
@@ -505,12 +500,3 @@ def select_listing_for_file(source: str, listings: List[TorrentListing], ctx: Bt
                 continue
             return listing
     return None
-
-
-def json_module():
-    import json
-
-    return json
-
-
-import json  # noqa: E402  (kept at bottom to avoid shadowing in _parse_jsonl typing)

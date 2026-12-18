@@ -8,8 +8,6 @@
 """Path-safety, digest, and manifest tests for the BT subsystem."""
 
 import hashlib
-import json
-import os
 import sys
 from pathlib import Path
 

@@ -10,26 +10,16 @@
 No auth by design (protected reverse proxy assumed); ``bt-settings-writable:
 false`` turns the endpoint read-only (403). Env-locked fields are rejected with
 400 naming the env var instead of silently overwriting the stored value.
-
-PR1 scope: USE_BT toggle + status only. BT_SEED_RATIO is accepted-but-ignored
-with a warning (slider deferred to PR2 via _SEED_RATIO_ENABLED).
 """
 
-import os
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from olah.bt.settings import VALID_SEED_RATIOS
-from olah.utils.logging import build_logger
-
-logger = build_logger("olah", "olah.log", logger_dir=os.environ.get("OLAH_LOG_PATH", "./logs"))
 
 router = APIRouter()
-
-# PR2: seed ratio + slider are active.
-_SEED_RATIO_ENABLED = True
 
 
 def _bt_manager(request: Request):
@@ -103,11 +93,7 @@ async def post_bt_settings(request: Request):
                 {"error": "seed_ratio is locked by the BT_SEED_RATIO environment variable."},
                 status_code=400,
             )
-        if not _SEED_RATIO_ENABLED:
-            if logger is not None:
-                logger.warning("POST /api/settings/bt: seed_ratio ignored (seeding lands in PR2).")
-        else:
-            seed_ratio = value
+        seed_ratio = value
     for key in payload:
         if key not in ("use_bt", "seed_ratio"):
             return JSONResponse({"error": f"Unknown field: {key}"}, status_code=400)

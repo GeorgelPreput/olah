@@ -7,7 +7,6 @@
 
 """build_bt_source eligibility gating + verified-block fallback tests."""
 
-import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,7 +18,6 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from olah.bt.models import BtFileContext  # noqa: E402
 from olah.bt.source import BtRequestSource, build_bt_source  # noqa: E402
 from olah.configs import OlahConfig  # noqa: E402
 

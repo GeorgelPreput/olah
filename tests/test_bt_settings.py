@@ -8,7 +8,6 @@
 """Settings store tests: atomic persistence, env precedence, field locks."""
 
 import json
-import os
 import sys
 from pathlib import Path
 
@@ -19,7 +18,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from olah.bt.settings import BtSettings, parse_seed_ratio_env, parse_use_bt_env  # noqa: E402
+from olah.bt.settings import BtSettings  # noqa: E402
 
 
 def _make_settings(tmp_path):
