@@ -20,19 +20,13 @@ import sys
 import threading
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from olah.bt.engine import BtManager  # noqa: E402
-from olah.bt.models import BtFileContext, TorrentFile, TorrentListing  # noqa: E402
-from olah.configs import OlahConfig  # noqa: E402
-
-COMMIT = "a" * 40
-SHA = "f" * 64
+from bt_fakes import FakeLt, FakeSession, make_ctx, make_listing, make_manager  # noqa: E402
 
 # Bounded so a regression can never hang the suite.
 POOL = 40          # concurrent jobs, so readers iterate a large dict
@@ -43,94 +37,10 @@ READER_DEADLINE = 6.0
 JOIN_TIMEOUT = 8.0
 
 
-def make_ctx(path="model.safetensors", sha=SHA):
-    return BtFileContext(
-        repo_type="models", org="org", repo="repo", commit=COMMIT,
-        file_path=path, file_size=100, expected_sha256=sha,
-    )
-
-
-def make_listing(infohash="1" * 40):
-    return TorrentListing(
-        source="pirateface", repo_type="models", repo_id="org/repo", revision=COMMIT,
-        infohash_v1=infohash,
-        magnet="magnet:?xt=urn:btih:" + infohash,
-        torrent_url="https://pirateface.co/api/torrents/" + infohash + ".torrent",
-        files=[TorrentFile(path="model.safetensors", size=100, sha256=SHA)],
-    )
-
-
-def make_manager(tmp_path):
-    config = OlahConfig()
-    config.repos_path = str(tmp_path / "repos")
-    config.bt_data_path = str(tmp_path / "bt-data")
-    config.bt_worker_grace = 0
-    return BtManager(config)
-
-
-class FakeFiles:
-    def num_files(self):
-        return 1
-
-    def file_flags(self, i):
-        return 0  # non-pad
-
-    def file_size(self, i):
-        return 100
-
-
-class FakeHandle:
-    def torrent_file(self):
-        return SimpleNamespace(files=FakeFiles)
-
-    def file_priority(self, index, priority):
-        pass
-
-    def resume(self):
-        pass
-
-    def status(self):
-        return SimpleNamespace(total_payload_download=0, all_time_upload=0)
-
-
-class FakeSession:
-    def add_torrent(self, atp):
-        return FakeHandle()
-
-    def remove_torrent(self, handle):
-        pass
-
-    def pause(self):
-        pass
-
-    def abort(self):
-        pass
-
-
-class FakeAtp:
-    def __init__(self):
-        self.ti = None
-        self.save_path = None
-        self.flags = 0
-
-
-class FakeLT:
-    class torrent_flags:
-        paused = 1
-        auto_managed = 2
-        seed_mode = 4
-
-    def add_torrent_params(self):
-        return FakeAtp()
-
-    def torrent_info(self, torrent_bytes):
-        return SimpleNamespace(files=FakeFiles)
-
-
 def _mutator(manager, stop, errors):
     """Stands in for the engine/session thread: drives the real mutating
     methods (registry insert/pop, children, interest, seed dicts, teardown)."""
-    session, lt = FakeSession(), FakeLT()
+    session, lt = FakeSession(), FakeLt(num_files=1)
     try:
         # Pool dirs must exist before _start_seed (it gates on isdir).
         for p in range(POOL):

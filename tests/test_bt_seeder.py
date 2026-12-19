@@ -36,6 +36,7 @@ from olah.bt.engine import BtManager  # noqa: E402
 from olah.cache.olah_cache import OlahCache  # noqa: E402
 from olah.configs import OlahConfig  # noqa: E402
 from olah.bt.models import BtFileContext, TorrentFile, TorrentListing  # noqa: E402
+from bt_fakes import real_hybrid_torrent_bytes  # noqa: E402
 
 COMMIT = "a" * 40
 SHA = hashlib.sha256(b"hello world payload").hexdigest()
@@ -1556,21 +1557,8 @@ def test_manager_status_merges_seeder_entries(tmp_path):
 # save dir by info_hashes().v1, not the v2-derived info_hash().
 # ---------------------------------------------------------------------------
 
-def _real_hybrid_torrent_bytes(tmp_path):
-    # 100-byte payload; deterministic (byte-identical across runs).
-    lt = pytest.importorskip("libtorrent")
-    payload = tmp_path / "hybrid-payload"
-    payload.mkdir()
-    (payload / "model.safetensors").write_bytes(b"x" * 100)
-    fs = lt.file_storage()
-    lt.add_files(fs, str(payload))
-    t = lt.create_torrent(fs, piece_size=16384)
-    lt.set_piece_hashes(t, str(tmp_path))
-    return bytes(lt.bencode(t.generate()))
-
-
 def test_torrent_paths_keys_save_dir_by_v1_infohash(tmp_path):
-    torrent_bytes = _real_hybrid_torrent_bytes(tmp_path)
+    torrent_bytes = real_hybrid_torrent_bytes(tmp_path)
     lt = pytest.importorskip("libtorrent")
     ti = lt.torrent_info(torrent_bytes)
     v1 = str(ti.info_hashes().v1).lower()

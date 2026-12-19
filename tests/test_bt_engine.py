@@ -32,37 +32,12 @@ if str(SRC) not in sys.path:
 
 import olah.bt.engine as bt_engine  # noqa: E402
 from olah.bt.engine import BtManager, FetchChild, TorrentJob, TorrentJobState  # noqa: E402
-from olah.bt.models import BtFileContext, TorrentFile, TorrentListing  # noqa: E402
+from olah.bt.models import BtFileContext  # noqa: E402
 from olah.bt import verify as bt_verify  # noqa: E402
-from olah.configs import OlahConfig  # noqa: E402
-
-COMMIT = "a" * 40
-SHA = "f" * 64
-
-
-def make_ctx(path="model.safetensors", sha=SHA):
-    return BtFileContext(
-        repo_type="models", org="org", repo="repo", commit=COMMIT,
-        file_path=path, file_size=100, expected_sha256=sha,
-    )
-
-
-def make_listing(infohash="1" * 40):
-    return TorrentListing(
-        source="pirateface", repo_type="models", repo_id="org/repo", revision=COMMIT,
-        infohash_v1=infohash,
-        magnet="magnet:?xt=urn:btih:" + infohash,
-        torrent_url="https://pirateface.co/api/torrents/" + infohash + ".torrent",
-        files=[TorrentFile(path="model.safetensors", size=100, sha256=SHA)],
-    )
-
-
-def make_manager(tmp_path, grace=0):
-    config = OlahConfig()
-    config.repos_path = str(tmp_path / "repos")
-    config.bt_data_path = str(tmp_path / "bt-data")
-    config.bt_worker_grace = grace
-    return BtManager(config)
+from bt_fakes import (  # noqa: E402
+    COMMIT, FakeHandle, FakeLt, FakeSeedHandle, FakeSession, counting_provider,
+    fake_torrent_info, make_ctx, make_listing, make_manager, real_hybrid_torrent_bytes,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -235,11 +210,6 @@ def test_enable_after_default_off_lazily_starts_and_acquires(tmp_path, monkeypat
         ctx = make_ctx()
         calls = []
 
-        class FakeProvider:
-            async def resolve(self, client, c):
-                calls.append(c)
-                return None
-
         status = await manager.apply_settings(True, None)
         try:
             assert status["available"] is True
@@ -251,7 +221,7 @@ def test_enable_after_default_off_lazily_starts_and_acquires(tmp_path, monkeypat
             assert manager._owner_fh is not None
 
             # Acquisition path is live: trigger_acquisition reaches providers.
-            manager._providers = {"pirateface": FakeProvider()}
+            manager._providers = {"pirateface": counting_provider(calls)}
             manager.trigger_acquisition(ctx)
             await asyncio.sleep(0.2)
             assert calls == [ctx]
@@ -343,12 +313,7 @@ def test_enqueue_fetch_uses_manager_providers(tmp_path):
     ctx = make_ctx()
     calls = []
 
-    class FakeProvider:
-        async def resolve(self, client, c):
-            calls.append(c)
-            return None
-
-    manager._providers = {"pirateface": FakeProvider()}
+    manager._providers = {"pirateface": counting_provider(calls)}
 
     async def run():
         manager._loop = asyncio.get_running_loop()
@@ -481,16 +446,6 @@ def test_cancel_child_by_key_removes_queued_child(tmp_path):
     assert c2.ctx.dedup_key() not in manager._interest
 
 
-class _RemoveSession:
-    """Session stand-in recording remove_torrent calls (no libtorrent)."""
-
-    def __init__(self):
-        self.removed = []
-
-    def remove_torrent(self, handle):
-        self.removed.append(handle)
-
-
 def test_child_done_retires_finished_job(tmp_path):
     """P2-2: the last child's success must retire the job, not leak it.
 
@@ -523,7 +478,7 @@ def test_failed_child_retires_empty_job(tmp_path):
     job.handle = handle
     manager._torrent_jobs[job.infohash_v1] = job
     manager._interest[child.ctx.dedup_key()] = 1
-    session = _RemoveSession()
+    session = FakeSession()
 
     manager._fail_child(session, job, child)
 
@@ -699,9 +654,9 @@ def test_deferred_children_behind_seed_handle_not_retired(tmp_path):
     manager._interest[c1.ctx.dedup_key()] = 1
     manager._interest[c2.ctx.dedup_key()] = 1
     manager._seed_handles[job.infohash_v1] = object()  # live seed handle owns the slot
-    session = _FakeAddSession()
+    session = FakeSession()
 
-    manager._handle_command(session, _FakeAddLt(), ("activate_next", job.infohash_v1))
+    manager._handle_command(session, FakeLt(), ("activate_next", job.infohash_v1))
 
     assert manager._seed_handles == {}  # seed evicted so the fetch can proceed
     assert session.removed  # seed handle removed, not leaked
@@ -712,42 +667,10 @@ def test_deferred_children_behind_seed_handle_not_retired(tmp_path):
     assert c2.ctx.dedup_key() in manager._interest
 
 
-class _CycleSession:
-    """Session stand-in for full start/finish cycles (no libtorrent)."""
-
-    def __init__(self):
-        self.added = []
-        self.removed = []
-
-    def add_torrent(self, atp):
-        self.added.append(atp)
-        return SimpleNamespace(
-            torrent_file=lambda: (_ for _ in ()).throw(RuntimeError("no metadata")),
-            file_priority=lambda i, p: None,
-            resume=lambda: None,
-            status=lambda: SimpleNamespace(total_payload_download=0),
-        )
-
-    def remove_torrent(self, handle):
-        self.removed.append(handle)
-
-
-class _CycleLt:
-    torrent_flags = SimpleNamespace(paused=1, auto_managed=2, seed_mode=4)
-
-    @staticmethod
-    def add_torrent_params():
-        return SimpleNamespace(ti=None, save_path=None, flags=0)
-
-    @staticmethod
-    def torrent_info(data):
-        return SimpleNamespace(files=lambda: SimpleNamespace(num_files=lambda: 1))
-
-
 def test_repeated_cycles_do_not_grow_job_registry(tmp_path):
     """P2-2: repeated fetch/verify cycles must not accumulate empty jobs."""
     manager = make_manager(tmp_path)
-    session, lt = _CycleSession(), _CycleLt()
+    session, lt = FakeSession(), FakeLt(num_files=1)
     infohash = "6" * 40
     for _ in range(3):
         ctx = make_ctx()
@@ -864,36 +787,13 @@ def test_refresh_bt_data_bytes_reads_disk(tmp_path):
     assert manager.status()["bt_data_bytes"] == 4096
 
 
-class _SeedHandle:
-    """Handle for _start_seed/_seed_tick: metadata + mutable counters."""
-
-    def __init__(self, upload=700, download=25):
-        self.upload = upload
-        self.download = download
-
-    def torrent_file(self):
-        return SimpleNamespace(
-            files=lambda: _FakeFileStorage([("model.bin", 200, 0), (".pad/0", 10, 1)])
-        )
-
-    def resume(self):
-        pass
-
-    def status(self):
-        return SimpleNamespace(all_time_upload=self.upload, all_time_download=self.download)
-
-
 def test_start_seed_populates_status_snapshot(tmp_path):
     manager = make_manager(tmp_path)
     ih = "3" * 40
     Path(manager.torrents_dir(ih)).mkdir(parents=True)
-    handle = _SeedHandle()
+    handle = FakeSeedHandle()
 
-    class _Session:
-        def add_torrent(self, atp):
-            return handle
-
-    manager._start_seed(_Session(), _FakeAddLt(), ih, b"t")
+    manager._start_seed(FakeSession(handle=handle), FakeLt(), ih, b"t")
     entry = [j for j in manager.status()["jobs"] if j["infohash"] == ih][0]
     assert entry["state"] == "seeding"
     assert entry["files"] == ["model.bin"]  # pad file excluded
@@ -907,13 +807,9 @@ def test_seed_tick_updates_ratio_snapshot(tmp_path):
     manager.settings.set(seed_ratio=2)
     ih = "2" * 40
     Path(manager.torrents_dir(ih)).mkdir(parents=True)
-    handle = _SeedHandle(upload=900, download=25)
+    handle = FakeSeedHandle(upload=900, download=25)
 
-    class _Session:
-        def add_torrent(self, atp):
-            return handle
-
-    manager._start_seed(_Session(), _FakeAddLt(), ih, b"t")
+    manager._start_seed(FakeSession(handle=handle), FakeLt(), ih, b"t")
     handle.upload = 1100  # 200 non-pad bytes uploaded since add
     manager._seed_tick(None)
     entry = [j for j in manager.status()["jobs"] if j["infohash"] == ih][0]
@@ -928,13 +824,9 @@ def test_seed_tick_stops_at_target_and_drops_snapshot(tmp_path):
     manager.settings.set(seed_ratio=2)
     ih = "2" * 40
     Path(manager.torrents_dir(ih)).mkdir(parents=True)
-    handle = _SeedHandle(upload=700, download=0)
+    handle = FakeSeedHandle(upload=700, download=0)
 
-    class _Session:
-        def add_torrent(self, atp):
-            return handle
-
-    manager._start_seed(_Session(), _FakeAddLt(), ih, b"t")
+    manager._start_seed(FakeSession(handle=handle), FakeLt(), ih, b"t")
     handle.upload = 3300  # (3300-700)/200 = 13 >= seed_ratio 2
     manager._loop = asyncio.new_event_loop()
     try:
@@ -961,24 +853,17 @@ def test_seed_cleanup_drops_stale_verified_entries(tmp_path):
     manager._verified[ctx.dedup_key()] = _verified_entry(manager, ih, ctx)
     manager._verified[sib_ctx.dedup_key()] = _verified_entry(manager, sibling, sib_ctx)
 
-    class _Session:
-        def add_torrent(self, atp):
-            return _SeedHandle()
-
-        def remove_torrent(self, handle):
-            pass
-
-    manager._start_seed(_Session(), _FakeAddLt(), ih, b"t")
+    manager._start_seed(FakeSession(FakeSeedHandle()), FakeLt(), ih, b"t")
 
     # cleanup=False: entry, manifest and data survive for resume/serving.
-    assert manager._remove_seed_handle(_Session(), ih, cleanup=False)
+    assert manager._remove_seed_handle(FakeSession(), ih, cleanup=False)
     assert manager._verified[ctx.dedup_key()]["infohash_v1"] == ih
     assert os.path.exists(manager.verified_manifest_path(ih, ctx))
     assert os.path.exists(manager.torrents_dir(ih))
 
     # cleanup=True: verified entries for this infohash are popped.
-    manager._start_seed(_Session(), _FakeAddLt(), ih, b"t")
-    assert manager._remove_seed_handle(_Session(), ih, cleanup=True)
+    manager._start_seed(FakeSession(FakeSeedHandle()), FakeLt(), ih, b"t")
+    assert manager._remove_seed_handle(FakeSession(), ih, cleanup=True)
     assert ctx.dedup_key() not in manager._verified
     assert manager.get_verified(ctx) is None
     assert not os.path.exists(manager.verified_manifest_path(ih, ctx))
@@ -1012,50 +897,9 @@ def test_negative_cache_exact_key(tmp_path):
 ROOT_NAME = "org--repo@abc123def4"  # PirateFace/OpenFace multi-file layout
 
 
-class _FakeFileStorage:
-    def __init__(self, files):
-        # list of (path, size, flags) in torrent file-index order
-        self._files = files
-
-    def num_files(self):
-        return len(self._files)
-
-    def file_path(self, i):
-        return self._files[i][0]
-
-    def file_size(self, i):
-        return self._files[i][1]
-
-    def file_flags(self, i):
-        return self._files[i][2]
-
-
-class _FakeTorrentInfo:
-    def __init__(self, name, files):
-        self._name = name
-        self._fs = _FakeFileStorage(files)
-
-    def info_hash(self):
-        return "1" * 40
-
-    def info_hashes(self):
-        return SimpleNamespace(v1="1" * 40)
-
-    def files(self):
-        return self._fs
-
-    def name(self):
-        return self._name
-
-
-def _fake_torrent_info(monkeypatch, name, files):
-    lt = pytest.importorskip("libtorrent")
-    monkeypatch.setattr(lt, "torrent_info", lambda data: _FakeTorrentInfo(name, files))
-
-
 def test_prepare_torrent_matches_target_under_root_dir(tmp_path, monkeypatch):
     # Multi-file torrent: file_path(i) is "<info.name>/<file>"; pads skipped.
-    _fake_torrent_info(
+    fake_torrent_info(
         monkeypatch,
         ROOT_NAME,
         [
@@ -1074,7 +918,7 @@ def test_prepare_torrent_matches_target_under_root_dir(tmp_path, monkeypatch):
 
 def test_prepare_torrent_single_file_no_strip(tmp_path, monkeypatch):
     # Single-file torrent: file_path(i) == info.name is already HF-relative.
-    _fake_torrent_info(monkeypatch, "model.safetensors", [("model.safetensors", 100, 0)])
+    fake_torrent_info(monkeypatch, "model.safetensors", [("model.safetensors", 100, 0)])
     manager = make_manager(tmp_path)
 
     result = manager._prepare_torrent(make_listing(), b"t", make_ctx())
@@ -1087,21 +931,8 @@ def test_prepare_torrent_single_file_no_strip(tmp_path, monkeypatch):
 # a hybrid v1+v2 torrent is v2-derived, not the v1 infohash the listing uses.
 # ---------------------------------------------------------------------------
 
-def _real_hybrid_torrent_bytes(tmp_path):
-    # 100-byte payload matches make_ctx/make_listing sizes; deterministic.
-    lt = pytest.importorskip("libtorrent")
-    payload = tmp_path / "hybrid-payload"
-    payload.mkdir()
-    (payload / "model.safetensors").write_bytes(b"x" * 100)
-    fs = lt.file_storage()
-    lt.add_files(fs, str(payload))
-    t = lt.create_torrent(fs, piece_size=16384)
-    lt.set_piece_hashes(t, str(tmp_path))
-    return bytes(lt.bencode(t.generate()))
-
-
 def test_prepare_torrent_hybrid_accepts_v1_infohash(tmp_path):
-    torrent_bytes = _real_hybrid_torrent_bytes(tmp_path)
+    torrent_bytes = real_hybrid_torrent_bytes(tmp_path)
     lt = pytest.importorskip("libtorrent")
     ti = lt.torrent_info(torrent_bytes)
     v1 = str(ti.info_hashes().v1).lower()
@@ -1115,7 +946,7 @@ def test_prepare_torrent_hybrid_accepts_v1_infohash(tmp_path):
 
 
 def test_prepare_torrent_hybrid_mismatch_still_rejected(tmp_path):
-    torrent_bytes = _real_hybrid_torrent_bytes(tmp_path)
+    torrent_bytes = real_hybrid_torrent_bytes(tmp_path)
     manager = make_manager(tmp_path)
 
     with pytest.raises(ValueError, match="infohash mismatch"):
@@ -1123,7 +954,7 @@ def test_prepare_torrent_hybrid_mismatch_still_rejected(tmp_path):
 
 
 def test_job_key_from_handle_uses_v1_infohash(tmp_path):
-    torrent_bytes = _real_hybrid_torrent_bytes(tmp_path)
+    torrent_bytes = real_hybrid_torrent_bytes(tmp_path)
     lt = pytest.importorskip("libtorrent")
     ti = lt.torrent_info(torrent_bytes)
     v1 = str(ti.info_hashes().v1).lower()
@@ -1318,20 +1149,6 @@ def _seed_verified(manager, ctx, payload=b"x" * 100, infohash="2" * 40):
         }
 
 
-def _counting_provider(resolves, fetches=None, listing=None):
-    class FakeProvider:
-        async def resolve(self, client, c):
-            resolves.append(c)
-            return listing
-
-        async def fetch_torrent_bytes(self, client, l):
-            if fetches is not None:
-                fetches.append(l)
-            return b"torrent-bytes"
-
-    return FakeProvider()
-
-
 def test_acquire_short_circuits_on_verified_manifest(tmp_path):
     manager = make_manager(tmp_path)
     _make_available(manager)
@@ -1339,7 +1156,7 @@ def test_acquire_short_circuits_on_verified_manifest(tmp_path):
     ctx = make_ctx(sha=hashlib.sha256(payload).hexdigest())
     _seed_verified(manager, ctx, payload=payload)
     resolves = []
-    manager._providers = {"pirateface": _counting_provider(resolves)}
+    manager._providers = {"pirateface": counting_provider(resolves)}
 
     async def run():
         manager._loop = asyncio.get_running_loop()
@@ -1358,7 +1175,7 @@ def test_acquire_returns_while_interest_active(tmp_path):
     _make_available(manager)
     ctx = make_ctx()
     resolves = []
-    manager._providers = {"pirateface": _counting_provider(resolves)}
+    manager._providers = {"pirateface": counting_provider(resolves)}
     manager._interest[ctx.dedup_key()] = 1
 
     async def run():
@@ -1408,7 +1225,7 @@ def test_enqueue_fetch_skips_negative_cached_exact(tmp_path):
     listing = make_listing()
     resolves = []
     fetches = []
-    manager._providers = {"pirateface": _counting_provider(resolves, fetches, listing)}
+    manager._providers = {"pirateface": counting_provider(resolves, fetches, listing)}
 
     def _reject(*_a, **_k):
         raise ValueError("infohash mismatch")
@@ -1437,96 +1254,6 @@ def test_enqueue_fetch_skips_negative_cached_exact(tmp_path):
 # by infohash key instead (no libtorrent needed).
 # ---------------------------------------------------------------------------
 
-class _FakeInfoHash:
-    def __init__(self, value):
-        self._value = value
-
-    def __str__(self):
-        return self._value
-
-
-class _FakeHandle:
-    """Minimal torrent_handle: fresh instances are never identical (is False)."""
-
-    calls = []  # shared: alerts act on fresh wrappers, not the stored one
-
-    def __init__(self, infohash):
-        self._infohash = _FakeInfoHash(infohash)
-
-    def info_hash(self):
-        return self._infohash
-
-    def info_hashes(self):
-        return SimpleNamespace(v1=self._infohash)
-
-    def torrent_file(self):
-        raise RuntimeError("no metadata")
-
-    def file_priority(self, index, priority):
-        _FakeHandle.calls.append(("priority", index, priority))
-
-    def pause(self):
-        _FakeHandle.calls.append(("pause",))
-
-    def resume(self):
-        _FakeHandle.calls.append(("resume",))
-
-    def flush_cache(self):
-        _FakeHandle.calls.append(("flush",))
-
-    def save_resume_data(self):
-        _FakeHandle.calls.append(("save_resume",))
-
-
-class _FakeAddSession:
-    """Session whose add_torrent succeeds or raises like libtorrent does."""
-
-    def __init__(self, fail=False):
-        self.fail = fail
-        self.added = []
-        self.removed = []
-
-    def add_torrent(self, atp):
-        if self.fail:
-            raise RuntimeError("torrent already exists in session")
-        self.added.append(atp)
-        return _FakeHandle("a" * 40)
-
-    def remove_torrent(self, handle):
-        self.removed.append(handle)
-
-
-class _FakeAddLt:
-    torrent_flags = SimpleNamespace(paused=1, auto_managed=2, seed_mode=4)
-
-    @staticmethod
-    def add_torrent_params():
-        return SimpleNamespace(ti=None, save_path=None, flags=0)
-
-    @staticmethod
-    def torrent_info(data):
-        return SimpleNamespace(files=lambda: SimpleNamespace(num_files=lambda: 2))
-
-
-class _FakeSession:
-    def __init__(self):
-        self.removed = []
-
-    def remove_torrent(self, handle):
-        self.removed.append(handle)
-
-
-class _FakeLt:
-    @staticmethod
-    def write_resume_data(params):
-        # Real libtorrent returns a dict-like entry, not bytes (2.1.3).
-        return {b"name": b"resume-entry"}
-
-    @staticmethod
-    def write_resume_data_buf(params):
-        return b"resume-bytes"
-
-
 def make_fetch_job(manager, infohash="a" * 40):
     job = TorrentJob(infohash, make_listing(infohash), b"torrent-bytes")
     job.state = TorrentJobState.FETCHING
@@ -1538,12 +1265,12 @@ def make_fetch_job(manager, infohash="a" * 40):
 def test_find_job_by_handle_matches_fresh_wrapper(tmp_path):
     manager = make_manager(tmp_path)
     job = make_fetch_job(manager)
-    job.handle = _FakeHandle("A" * 40)  # stored under mixed case, key is lower
+    job.handle = FakeHandle("A" * 40)  # stored under mixed case, key is lower
 
     # Same infohash, different wrapper object: must match (identity never does).
-    assert manager._find_job_by_handle(_FakeHandle("a" * 40)) is job
+    assert manager._find_job_by_handle(FakeHandle("a" * 40)) is job
     assert manager._find_job_by_handle(job.handle) is job
-    assert manager._find_job_by_handle(_FakeHandle("b" * 40)) is None
+    assert manager._find_job_by_handle(FakeHandle("b" * 40)) is None
     assert manager._find_job_by_handle(None) is None
 
 
@@ -1552,28 +1279,28 @@ def test_alert_chain_advances_fetching_to_removed(tmp_path):
     job = make_fetch_job(manager)
     finalized = []
     manager._finalize_child = lambda j: finalized.append(j)
-    session = _FakeSession()
-    job.handle = _FakeHandle("a" * 40)
-    _FakeHandle.calls = []
+    session = FakeSession()
+    job.handle = FakeHandle("a" * 40)
+    FakeHandle.calls = []
 
     # Each alert delivers a fresh wrapper object with equal infohash.
-    manager._on_torrent_finished(_FakeHandle("a" * 40))
+    manager._on_torrent_finished(FakeHandle("a" * 40))
     assert job.state == TorrentJobState.FLUSHING
-    assert ("pause",) in _FakeHandle.calls
-    assert ("flush",) in _FakeHandle.calls
+    assert ("pause",) in FakeHandle.calls
+    assert ("flush",) in FakeHandle.calls
 
-    manager._on_cache_flushed(_FakeHandle("a" * 40))
+    manager._on_cache_flushed(FakeHandle("a" * 40))
     assert job.state == TorrentJobState.SAVING_RESUME
-    assert ("save_resume",) in _FakeHandle.calls
+    assert ("save_resume",) in FakeHandle.calls
 
-    manager._on_resume_data(session, _FakeLt(), _FakeHandle("a" * 40), None)
+    manager._on_resume_data(session, FakeLt(), FakeHandle("a" * 40), None)
     assert job.state == TorrentJobState.REMOVING
     assert session.removed and job.handle is None
     assert finalized == [job]
     assert os.path.exists(manager.resume_path(job.infohash_v1))
 
     # torrent_removed after the explicit removal: no crash, stays cleared.
-    manager._on_torrent_removed(_FakeHandle("a" * 40))
+    manager._on_torrent_removed(FakeHandle("a" * 40))
     assert job.handle is None
 
 
@@ -1588,8 +1315,8 @@ def test_on_resume_data_serializes_real_libtorrent_params(tmp_path):
     job.state = TorrentJobState.SAVING_RESUME
     finalized = []
     manager._finalize_child = lambda j: finalized.append(j)
-    session = _FakeSession()
-    job.handle = _FakeHandle("a" * 40)
+    session = FakeSession()
+    job.handle = FakeHandle("a" * 40)
 
     # Real add_torrent_params from a real torrent_info, like alert.params.
     info = {
@@ -1602,7 +1329,7 @@ def test_on_resume_data_serializes_real_libtorrent_params(tmp_path):
     params = lt.add_torrent_params()
     params.ti = lt.torrent_info(lt.bencode(tor))
 
-    manager._on_resume_data(session, lt, _FakeHandle("a" * 40), params)
+    manager._on_resume_data(session, lt, FakeHandle("a" * 40), params)
 
     assert finalized == [job]
     assert session.removed
@@ -1615,10 +1342,10 @@ def test_on_resume_data_serializes_real_libtorrent_params(tmp_path):
 def test_torrent_error_fails_active_child(tmp_path):
     manager = make_manager(tmp_path)
     job = make_fetch_job(manager)
-    job.handle = _FakeHandle("a" * 40)
-    session = _FakeSession()
+    job.handle = FakeHandle("a" * 40)
+    session = FakeSession()
 
-    manager._on_torrent_error(session, _FakeHandle("a" * 40), "boom")
+    manager._on_torrent_error(session, FakeHandle("a" * 40), "boom")
 
     assert job.error == "boom"
     assert job.state == TorrentJobState.FAILED
@@ -1638,7 +1365,7 @@ def test_fetch_child_evicts_forever_seed_and_proceeds(tmp_path):
     ctx = make_ctx()
     job = TorrentJob(infohash, listing, b"torrent-bytes")
     manager._torrent_jobs[infohash] = job
-    seed_handle = _FakeHandle(infohash)
+    seed_handle = FakeHandle(infohash)
     manager._seed_handles[infohash] = seed_handle
     manager._seed_totals[infohash] = 100
     manager._seed_baselines[infohash] = 5
@@ -1651,7 +1378,7 @@ def test_fetch_child_evicts_forever_seed_and_proceeds(tmp_path):
 
     # Ordered event log: the seed removal must complete before the fetch add
     # (duplicate add is only safe after the handle is gone).
-    session = _FakeAddSession()
+    session = FakeSession()
     events = []
     real_remove, real_add = session.remove_torrent, session.add_torrent
     session.remove_torrent = lambda h: (events.append("remove"), real_remove(h))
@@ -1660,7 +1387,7 @@ def test_fetch_child_evicts_forever_seed_and_proceeds(tmp_path):
     # GET for another file of a torrent that is currently Forever-seeding:
     # the seed handle is evicted (cleanup=False) and the child runs.
     manager._start_child(
-        session, _FakeAddLt(), infohash, listing, b"torrent-bytes", ctx, 0, None, generation=1
+        session, FakeLt(), infohash, listing, b"torrent-bytes", ctx, 0, None, generation=1
     )
     assert manager._seed_handles == {}  # seed slot freed before add
     assert manager._seed_totals == {} and manager._seed_baselines == {}
@@ -1686,11 +1413,11 @@ def test_fetch_child_completes_and_leaves_no_orphans(tmp_path):
     job.children.append(child)
     manager._torrent_jobs[infohash] = job
     manager._interest[ctx.dedup_key()] = 1
-    seed_handle = _FakeHandle(infohash)
+    seed_handle = FakeHandle(infohash)
     manager._seed_handles[infohash] = seed_handle
-    session = _FakeAddSession()
+    session = FakeSession()
 
-    manager._activate_next_child(session, _FakeAddLt(), job)
+    manager._activate_next_child(session, FakeLt(), job)
     assert job.active is child
     assert len(session.added) == 1
 
@@ -1708,9 +1435,9 @@ def test_fetch_child_completes_and_leaves_no_orphans(tmp_path):
 def test_forever_seed_keeps_running_without_fetch(tmp_path):
     manager = make_manager(tmp_path)
     infohash = "a" * 40
-    seed_handle = _FakeHandle(infohash)
+    seed_handle = FakeHandle(infohash)
     manager._seed_handles[infohash] = seed_handle
-    session = _FakeAddSession()
+    session = FakeSession()
 
     # Session-loop sweep with no queued children anywhere: the Forever seed
     # must not be touched.
@@ -1727,7 +1454,7 @@ def test_forever_seed_keeps_running_without_fetch(tmp_path):
     other_job = TorrentJob(other, other_listing, b"torrent-bytes")
     manager._torrent_jobs[other] = other_job
     manager._start_child(
-        session, _FakeAddLt(), other, other_listing, b"torrent-bytes",
+        session, FakeLt(), other, other_listing, b"torrent-bytes",
         other_ctx, 0, None, generation=1
     )
     assert manager._seed_handles == {infohash: seed_handle}
@@ -1745,8 +1472,8 @@ def test_deferred_child_activates_after_seed_handle_removed(tmp_path):
     job.children.append(child)
     manager._torrent_jobs[infohash] = job
     manager._interest[ctx.dedup_key()] = 1
-    manager._seed_handles[infohash] = _FakeHandle(infohash)
-    session = _FakeAddSession()
+    manager._seed_handles[infohash] = FakeHandle(infohash)
+    session = FakeSession()
 
     # Still seeding: deferred, nothing scheduled.
     manager._wake_deferred_children()
@@ -1757,7 +1484,7 @@ def test_deferred_child_activates_after_seed_handle_removed(tmp_path):
     manager._seed_handles.clear()
     manager._wake_deferred_children()
     assert manager._cmd_queue.get_nowait() == ("activate_next", infohash)
-    manager._handle_command(session, _FakeAddLt(), ("activate_next", infohash))
+    manager._handle_command(session, FakeLt(), ("activate_next", infohash))
     assert job.active is child
     assert job.state == TorrentJobState.FETCHING
     assert job.handle is not None
@@ -1780,17 +1507,17 @@ def test_add_torrent_exception_does_not_wedge_queue(tmp_path):
     manager._torrent_jobs[infohash] = job
     manager._interest[ctx1.dedup_key()] = 1
     manager._interest[ctx2.dedup_key()] = 1
-    session = _FakeAddSession(fail=True)
+    session = FakeSession(fail=True)
 
     # First activation raises duplicate-torrent: must not stay active/handleless.
-    manager._activate_next_child(session, _FakeAddLt(), job)
+    manager._activate_next_child(session, FakeLt(), job)
     assert job.active is None
     assert job.handle is None
     assert ctx1.dedup_key() not in manager._interest  # failed child released
     assert manager._cmd_queue.get_nowait() == ("activate_next", infohash)  # sibling scheduled
 
     # Sibling runs on the next activate command even while adds keep failing.
-    manager._handle_command(session, _FakeAddLt(), ("activate_next", infohash))
+    manager._handle_command(session, FakeLt(), ("activate_next", infohash))
     assert job.active is None
     assert job.handle is None
     assert not job.children
@@ -1954,12 +1681,7 @@ def test_teardown_clears_seed_handles_and_forgets(tmp_path):
         manager._seed_handles["a" * 40] = object()
         manager._seed_totals["a" * 40] = 100
         manager._seed_baselines["a" * 40] = 0
-        session = SimpleNamespace(
-            removed=[],
-            remove_torrent=lambda h: session.removed.append(h),
-            pause=lambda: None,
-            abort=lambda: None,
-        )
+        session = FakeSession()
 
         manager._teardown_session(session)
         await asyncio.sleep(0)  # let call_soon_threadsafe callbacks run
