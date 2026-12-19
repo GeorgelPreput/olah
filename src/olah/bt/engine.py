@@ -278,14 +278,10 @@ class BtManager:
 
     async def _initialize_engine(self) -> None:
         """Full BT init: dirs, providers, worker registry, grace, owner lock,
-        session thread, seeder. Shared by startup and lazy enable (P1-8c)."""
+        session thread, seeder. Shared by startup and lazy enable (P1-8c).
+        The libtorrent/OLAH_BT_DISABLED gates live in start(); a reason of
+        "disabled" implies both already passed there."""
         self._loop = asyncio.get_running_loop()
-        if not libtorrent_available():
-            self._set_unavailable("libtorrent_missing")
-            return
-        if os.environ.get("OLAH_BT_DISABLED") == "1":
-            self._set_unavailable("multi_worker")
-            return
         os.makedirs(self._bt_data_path, exist_ok=True)
         for sub in ("torrents", "verified", "catalog", "resume", "workers"):
             os.makedirs(os.path.join(self._bt_data_path, sub), exist_ok=True)

@@ -417,18 +417,22 @@ class Seeder:
         if not await self._run_io(self._files_intact, entries, save_path):
             return "stale"
         baseline = await engine.add_seed_torrent(infohash, torrent_bytes)
-        if baseline is None:
+        if not self._finish_seed_add(infohash, entry, baseline):
             return "keep"
-        # The engine's post-add value is the correct monitoring baseline: with
-        # restored resume data it carries the pre-restart upload count (the
-        # stored one would undercount); without resume data the counter
-        # restarts at 0 and any larger stored baseline would make the ratio
-        # negative forever.
+        logger.info(f"BT seeding: restored seed handle {infohash} ({entry.get('origin')}-origin)")
+        return "seeded"
+
+    def _finish_seed_add(self, infohash: str, entry: Dict[str, Any], baseline) -> bool:
+        """Stamp the fresh baseline, activate the seed, persist state."""
+        if baseline is None:
+            return False
+        # The engine's post-add value is the correct monitoring baseline:
+        # restored resume data carries the pre-restart upload count; without
+        # it the counter restarts at 0 (a stored larger one goes negative).
         self._state[infohash] = dict(entry, upload_at_seed_start=baseline)
         self._active_seeds.add(infohash)
         self._save_state()
-        logger.info(f"BT seeding: restored seed handle {infohash} ({entry.get('origin')}-origin)")
-        return "seeded"
+        return True
 
     def _files_intact(self, entries, save_path: str) -> bool:
         """Every non-pad torrent entry present on disk with the exact size."""
@@ -618,14 +622,8 @@ class Seeder:
         # set by the engine only now (all fetch children drained/removed is
         # enforced by the engine command handler).
         baseline = await engine.add_seed_torrent(infohash_v1, torrent_bytes)
-        if baseline is None:
-            # Already seeding / fetch work pending / engine down: the data may
-            # be shared with live state, so preserve it (P1-2).
-            await self._cleanup_failed_attempt(save_path, infohash_v1, created)
-            return False
-        self._state[infohash_v1] = {
+        state_entry = {
             "origin": origin_name,
-            "upload_at_seed_start": baseline,
             # Listing identity for post-restart rehydration (P1-3).
             "source": listing.source,
             "torrent_url": listing.torrent_url,
@@ -633,8 +631,11 @@ class Seeder:
             "repo_id": listing.repo_id,
             "revision": listing.revision,
         }
-        self._active_seeds.add(infohash_v1)
-        self._save_state()
+        if not self._finish_seed_add(infohash_v1, state_entry, baseline):
+            # Already seeding / fetch work pending / engine down: the data may
+            # be shared with live state, so preserve it (P1-2).
+            await self._cleanup_failed_attempt(save_path, infohash_v1, created)
+            return False
         logger.info(f"BT seeding: now seeding {infohash_v1} ({self._state[infohash_v1]['origin']}-origin)")
         return True
 
