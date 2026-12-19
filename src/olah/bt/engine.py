@@ -13,7 +13,7 @@ Hashing / block reads / materialization never happen on the session thread --
 they run on a bounded I/O executor and report back with generation tokens so
 stale results are discarded.
 
-Handle ownership invariants (plan section 7):
+Handle ownership invariants:
 * ONE fetch handle per ``infohash_v1`` at a time; file children run FIFO,
   one active per torrent.
 * A fetch handle is paused, flushed, resume-saved, then REMOVED (files kept)
@@ -21,7 +21,7 @@ Handle ownership invariants (plan section 7):
   handle for the infohash exists.
 * Re-adding for the next child restores resume data with ALL priorities zero
   and only the active file enabled, paused + non-auto-managed.
-* Seed handles (PR2) exist only after every fetch child is drained AND every
+* Seed handles exist only after every fetch child is drained AND every
   non-pad file is verified.
 """
 
@@ -58,7 +58,7 @@ class TorrentJobState:
     FAILED = "failed"
 
 
-# API-facing job state names (plan §4). FLUSHING/SAVING_RESUME/REMOVING are
+# API-facing job state names. FLUSHING/SAVING_RESUME/REMOVING are
 # sub-second post-verification finalization steps, reported as "verifying".
 _API_JOB_STATES = {
     TorrentJobState.ADDING: "fetching",
@@ -188,7 +188,7 @@ class BtManager:
         # any fetch/verify work is repeated for the same exact tuple.
         self._exact_negative = NegativeCache()
 
-        # Seeder hook (PR2). PR1 leaves this None.
+        # Seeder hook; None until seeding starts.
         self.seeder = None
         # Seed handles (engine thread only): infohash -> handle; totals for
         # ratio math (verified non-pad torrent bytes); baselines persisted by
@@ -247,16 +247,15 @@ class BtManager:
         Never raises for 'expected' unavailability (missing libtorrent, owner
         lock held, multi-worker): those set available=False with a reason.
         Config errors (nesting, invalid env) DO raise -- the operator must fix
-        the config. Default-off (P1-8c): no bt-data dirs, providers, worker
+        the config. Default-off: no bt-data dirs, providers, worker
         registry, heartbeat, owner lock, session/listen port/DHT, seeder, and
         no grace sleep; enabling later runs the same path lazily.
         """
         # Env validation first: a typo in USE_BT or BT_SEED_RATIO must fail
         # startup before any directory, worker file, lock or thread exists
-        # (PR2: the seed ratio is validated strictly).
         from olah.bt.settings import parse_use_bt_env, validate_startup_env
 
-        validate_startup_env(strict_seed_ratio=True)  # PR2: seed ratio enforced
+        validate_startup_env(strict_seed_ratio=True)  # seed ratio enforced
         self.validate_paths(self._config)
         if self._started:
             return
@@ -278,7 +277,7 @@ class BtManager:
 
     async def _initialize_engine(self) -> None:
         """Full BT init: dirs, providers, worker registry, grace, owner lock,
-        session thread, seeder. Shared by startup and lazy enable (P1-8c).
+        session thread, seeder. Shared by startup and lazy enable.
         The libtorrent/OLAH_BT_DISABLED gates live in start(); a reason of
         "disabled" implies both already passed there."""
         self._loop = asyncio.get_running_loop()
@@ -329,7 +328,7 @@ class BtManager:
 
         self._http = httpx.AsyncClient(timeout=30)
 
-        # Seeding scanner (PR2): created here so PR1-only installs never see it.
+        # Seeding scanner: exists only after full engine init.
         try:
             from olah.bt.seeder import Seeder
 
@@ -749,7 +748,7 @@ class BtManager:
     def infohash_has_live_state(self, infohash: str) -> bool:
         """True when fetch/seed/verified state exists for the infohash.
 
-        Seeder cleanup guard (P1-2): torrent data shared with an active fetch
+        Seeder cleanup guard: torrent data shared with an active fetch
         job, a queued/active child, a seed handle, or a verified manifest must
         never be torn down. Engine-thread dicts are read under _state_lock,
         same as status()/get_verified().
@@ -766,7 +765,7 @@ class BtManager:
 
     def status(self) -> Dict[str, Any]:
         # Pure in-memory snapshot: job states are normalized to the API-facing
-        # names (plan §4), seed snapshots are maintained by the session thread,
+        # names, seed snapshots are maintained by the session thread,
         # and bt_data_bytes is the session-thread-cached size, so a status read
         # never walks the filesystem (never blocks the loop).
         with self._state_lock:
@@ -792,7 +791,7 @@ class BtManager:
                 "bt_data_bytes": self._bt_data_bytes,
                 "jobs": jobs,
             }
-        # Seeder visibility (P2-1): materializing entries and seed origins.
+        # Seeder visibility: materializing entries and seed origins.
         # The seeder's dicts are event-loop-owned; read-only snapshot here.
         if self.seeder is not None:
             for entry in self.seeder.status_entries():
@@ -872,8 +871,8 @@ class BtManager:
         self._resolve_pending_futures()
 
     async def _enable_engine(self) -> None:
-        """Toggle-on: recreate the session thread after a disable (P0-5), or
-        lazily run the full init path when startup stayed idle (P1-8c)."""
+        """Toggle-on: recreate the session thread after a disable, or
+        lazily run the full init path when startup stayed idle."""
         if self._engine_alive():
             return
         # multi_worker / owner_lock / libtorrent_missing / shutdown are not
@@ -1138,7 +1137,7 @@ class BtManager:
         Runs each session-loop pass (~1s). Children still behind a live seed
         handle stay deferred; once the handle is removed the sweep re-checks
         every pass, so a missed/racing removal alert cannot leave a job
-        queued forever (P1-5).
+        queued forever.
         """
         with self._state_lock:
             due = [
@@ -1291,7 +1290,7 @@ class BtManager:
                 self._torrent_jobs.pop(job.infohash_v1, None)
                 return
             # One libtorrent handle per infohash: a live seed handle owns the
-            # slot (P1-5). A queued fetch outranks seeding (P2-5): evict the
+            # slot. A queued fetch outranks seeding: evict the
             # seed handle instead of deferring forever behind an unstoppable
             # ratio=-1 Forever seed. cleanup=False keeps data and resume file;
             # the normal seed scan/rehydration re-adds it when allowed.
@@ -1639,7 +1638,7 @@ class BtManager:
         ) if self._loop else None
         self._finish_child(job, child, ok=False)
         # Prune the offending file's now-empty dirs; remove the whole torrent
-        # data dir only when no verified sibling or fetch state remains (P2-3).
+        # data dir only when no verified sibling or fetch state remains.
         self._prune_empty_dirs(job.infohash_v1, child.torrent_rel_path or child.ctx.file_path)
         if not self.infohash_has_live_state(job.infohash_v1):
             try:
@@ -1651,7 +1650,7 @@ class BtManager:
             self._retire_job(job)
 
     def _prune_empty_dirs(self, infohash: str, rel_path: str) -> None:
-        """Remove dirs left empty by a deleted file, deepest first (P2-3)."""
+        """Remove dirs left empty by a deleted file, deepest first."""
         base = os.path.realpath(self.torrents_dir(infohash))
         d = os.path.dirname(os.path.join(base, *rel_path.split("/")))
         while d.startswith(base + os.sep):
@@ -1682,7 +1681,7 @@ class BtManager:
                 wake = False
                 # Last child finished and nothing else owns the job (no live
                 # handle, so no flush/resume/remove is in flight): retire it
-                # here — no activate_next fires for an empty job (P2-2).
+                # here — no activate_next fires for an empty job.
                 if job.handle is None:
                     self._torrent_jobs.pop(job.infohash_v1, None)
         if wake:

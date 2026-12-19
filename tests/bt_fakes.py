@@ -33,6 +33,7 @@ SHA = "f" * 64
 
 
 def make_ctx(path="model.safetensors", sha=SHA):
+    """BtFileContext fixture: one file under org/repo at COMMIT."""
     return BtFileContext(
         repo_type="models", org="org", repo="repo", commit=COMMIT,
         file_path=path, file_size=100, expected_sha256=sha,
@@ -40,6 +41,7 @@ def make_ctx(path="model.safetensors", sha=SHA):
 
 
 def make_listing(infohash="1" * 40):
+    """TorrentListing fixture whose single file matches make_ctx."""
     return TorrentListing(
         source="pirateface", repo_type="models", repo_id="org/repo", revision=COMMIT,
         infohash_v1=infohash,
@@ -50,6 +52,7 @@ def make_listing(infohash="1" * 40):
 
 
 def make_manager(tmp_path, grace=0):
+    """BtManager on a tmp_path-backed config; zero worker grace by default."""
     config = OlahConfig()
     config.repos_path = str(tmp_path / "repos")
     config.bt_data_path = str(tmp_path / "bt-data")
@@ -115,6 +118,7 @@ def fake_torrent_info(monkeypatch, name, files):
 class FakeHandle:
     """fetch torrent_handle: fresh wrappers never match by identity; records calls."""
 
+    # shortcut: .calls is class-level shared state; members assert membership only, never order
     calls = []  # shared: alerts act on fresh wrappers, not the stored one
 
     def __init__(self, infohash="a" * 40, downloaded=0):
@@ -241,6 +245,7 @@ def counting_provider(resolves, fetches=None, listing=None):
 
 
 def real_hybrid_torrent_bytes(tmp_path):
+    """Real hybrid v1+v2 torrent bytes via libtorrent (skips the test without it)."""
     # 100-byte deterministic hybrid v1+v2 torrent (payload under a root dir).
     lt = pytest.importorskip("libtorrent")
     payload = tmp_path / "hybrid-payload"

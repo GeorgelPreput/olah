@@ -124,7 +124,7 @@ class CatalogProvider:
             return None
         if cached is None:
             # A cached None match still re-fetches: _cache_get returns None for it.
-            match = select_listing_for_file(self.name, await fetch(client, ctx), ctx)
+            match = select_listing_for_file(await fetch(client, ctx), ctx)
             if match is None:
                 await self._negative.set(neg_key, self._negative_ttl)
             self._cache_put(cache_key, match)
@@ -479,7 +479,7 @@ def _manifest_subsets(manifest: Dict[str, Any]) -> List[str]:
     return [s for s in subs if isinstance(s, str)]
 
 
-def select_listing_for_file(source: str, listings: List[TorrentListing], ctx: BtFileContext) -> Optional[TorrentListing]:
+def select_listing_for_file(listings: List[TorrentListing], ctx: BtFileContext) -> Optional[TorrentListing]:
     """Exact-match a listing to the requested file (PF issue #431: the listing
     revision can disagree with torrent content, so require exact commit AND
     path AND sha256 AND size)."""

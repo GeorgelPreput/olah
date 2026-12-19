@@ -83,7 +83,7 @@ def test_start_invalid_use_bt_fails_before_resources(tmp_path, monkeypatch):
 
 
 def test_start_invalid_seed_ratio_fails_before_resources(tmp_path, monkeypatch):
-    """PR2: BT_SEED_RATIO is enforced, so an invalid value must fail startup
+    """BT_SEED_RATIO is enforced, so an invalid value must fail startup
     with a clear error before any resource is created."""
     monkeypatch.setenv("USE_BT", "true")
     monkeypatch.setenv("BT_SEED_RATIO", "garbage")
@@ -147,7 +147,7 @@ def test_start_disabled_env_reports_multi_worker(tmp_path, monkeypatch):
 
 
 def test_start_default_off_creates_no_resources(tmp_path, monkeypatch):
-    """P1-8c: default-off startup must not create any BT resource, delay
+    """Default-off startup must not create any BT resource, delay
     startup, or open a session; reading GET /api/settings/bt must not start it."""
     monkeypatch.delenv("USE_BT", raising=False)
     monkeypatch.delenv("BT_SEED_RATIO", raising=False)
@@ -192,10 +192,9 @@ def test_start_default_off_creates_no_resources(tmp_path, monkeypatch):
 
 
 def test_enable_after_default_off_lazily_starts_and_acquires(tmp_path, monkeypatch):
-    """P1-8c: enabling via the settings POST after a default-off startup must
+    """Enabling via the settings POST after a default-off startup must
     lazily run the full init path (dirs, providers, worker registry, owner
-    lock, session) and make acquisition work; disable/enable again still works
-    (P0-5)."""
+    lock, session) and make acquisition work; disable/enable again still works."""
     monkeypatch.delenv("USE_BT", raising=False)
     monkeypatch.delenv("BT_SEED_RATIO", raising=False)
     monkeypatch.setattr(bt_engine, "libtorrent_available", lambda: True)
@@ -226,7 +225,7 @@ def test_enable_after_default_off_lazily_starts_and_acquires(tmp_path, monkeypat
             await asyncio.sleep(0.2)
             assert calls == [ctx]
 
-            # Toggle off (P0-5), then on again.
+            # Toggle off, then on again.
             status = await manager.apply_settings(False, None)
             assert status["unavailable_reason"] == "disabled"
             assert manager._engine_alive() is False
@@ -241,7 +240,7 @@ def test_enable_after_default_off_lazily_starts_and_acquires(tmp_path, monkeypat
 
 
 def test_start_use_bt_true_ratio_zero_still_starts(tmp_path, monkeypatch):
-    """P1-8c: seed ratio 0 with use_bt=true still uses BT fetches (only
+    """Seed ratio 0 with use_bt=true still uses BT fetches (only
     seeding stays off), so the engine must start."""
     monkeypatch.setenv("USE_BT", "true")
     monkeypatch.setenv("BT_SEED_RATIO", "0")
@@ -262,7 +261,7 @@ def test_start_use_bt_true_ratio_zero_still_starts(tmp_path, monkeypatch):
 
 
 def test_start_invalid_ratio_fails_even_when_bt_disabled(tmp_path, monkeypatch):
-    """P1-4 ordering + P1-8c: env validation is strict on PR2, so an invalid
+    """Env validation is strict, so an invalid
     BT_SEED_RATIO must fail startup even when BT would stay idle
     (USE_BT=false) -- before the default-off gate and before any resource."""
     monkeypatch.setenv("USE_BT", "false")
@@ -282,7 +281,7 @@ def test_start_invalid_ratio_fails_even_when_bt_disabled(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Provider wiring (P0-1 regression: per-call factory raised ImportError)
+# Provider wiring (regression: per-call factory raised ImportError)
 # ---------------------------------------------------------------------------
 
 def test_start_builds_providers_once(tmp_path, monkeypatch):
@@ -447,7 +446,7 @@ def test_cancel_child_by_key_removes_queued_child(tmp_path):
 
 
 def test_child_done_retires_finished_job(tmp_path):
-    """P2-2: the last child's success must retire the job, not leak it.
+    """The last child's success must retire the job, not leak it.
 
     The activate_next-idle retirement path never fires for the final child
     (no wake is queued), so success must retire the job itself or
@@ -468,7 +467,7 @@ def test_child_done_retires_finished_job(tmp_path):
 
 
 def test_failed_child_retires_empty_job(tmp_path):
-    """P2-2: timeout/error failure of the last child retires the job and
+    """Timeout/error failure of the last child retires the job and
     leaves no stale handle in the session."""
     manager = make_manager(tmp_path)
     job = TorrentJob("4" * 40, make_listing("4" * 40), b"")
@@ -489,7 +488,7 @@ def test_failed_child_retires_empty_job(tmp_path):
 
 
 def test_sha_mismatch_child_retires_empty_job(tmp_path):
-    """P2-2: a SHA-mismatched last child leaves no empty job behind."""
+    """A SHA-mismatched last child leaves no empty job behind."""
     manager = make_manager(tmp_path)
     job = TorrentJob("5" * 40, make_listing("5" * 40), b"")
     child = FetchChild(make_ctx(), job.listing, b"", generation=0)
@@ -514,7 +513,7 @@ def _verified_entry(manager, infohash, ctx):
 
 
 def test_sha_mismatch_keeps_verified_sibling(tmp_path):
-    """P2-3: one bad file must not delete a verified sibling's data."""
+    """One bad file must not delete a verified sibling's data."""
     manager = make_manager(tmp_path)
     ih = "5" * 40
     job = TorrentJob(ih, make_listing(ih), b"")
@@ -542,7 +541,7 @@ def test_sha_mismatch_keeps_verified_sibling(tmp_path):
 
 
 def test_sha_mismatch_prunes_only_empty_dirs(tmp_path):
-    """P2-3: the failed file's empty dirs go; sibling data stays."""
+    """The failed file's empty dirs go; sibling data stays."""
     manager = make_manager(tmp_path)
     ih = "5" * 40
     job = TorrentJob(ih, make_listing(ih), b"")
@@ -565,7 +564,7 @@ def test_sha_mismatch_prunes_only_empty_dirs(tmp_path):
 
 
 def test_sha_mismatch_cleans_dir_without_live_state(tmp_path):
-    """P2-3: with no verified siblings, whole-dir cleanup still happens."""
+    """With no verified siblings, whole-dir cleanup still happens."""
     manager = make_manager(tmp_path)
     ih = "5" * 40
     job = TorrentJob(ih, make_listing(ih), b"")
@@ -584,7 +583,7 @@ def test_sha_mismatch_cleans_dir_without_live_state(tmp_path):
 
 
 def test_sha_mismatch_live_handle_prevents_dir_removal(tmp_path):
-    """P2-3: a live job handle (seeding) keeps the torrent data dir alive."""
+    """A live job handle (seeding) keeps the torrent data dir alive."""
     manager = make_manager(tmp_path)
     ih = "5" * 40
     job = TorrentJob(ih, make_listing(ih), b"")
@@ -608,7 +607,7 @@ def test_sha_mismatch_live_handle_prevents_dir_removal(tmp_path):
 
 
 def test_sha_mismatch_seed_handle_only_prevents_dir_removal(tmp_path):
-    """P2-3: a registered seed handle alone keeps the data dir alive."""
+    """A registered seed handle alone keeps the data dir alive."""
     manager = make_manager(tmp_path)
     ih = "5" * 40
     job = TorrentJob(ih, make_listing(ih), b"")
@@ -628,7 +627,7 @@ def test_sha_mismatch_seed_handle_only_prevents_dir_removal(tmp_path):
 
 
 def test_job_with_queued_sibling_not_retired(tmp_path):
-    """P2-2: retirement must not fire while queued work remains."""
+    """Retirement must not fire while queued work remains."""
     manager = make_manager(tmp_path)
     job, c1, c2 = _job_with_children()
     manager._torrent_jobs[job.infohash_v1] = job
@@ -645,7 +644,7 @@ def test_job_with_queued_sibling_not_retired(tmp_path):
 
 
 def test_deferred_children_behind_seed_handle_not_retired(tmp_path):
-    """P2-2 + P2-5: activating a queued child behind a live seed handle evicts
+    """Activating a queued child behind a live seed handle evicts
     the seed (cleanup=False) and runs the child; siblings stay queued with
     their interest held and the job is not retired mid-queue."""
     manager = make_manager(tmp_path)
@@ -668,7 +667,7 @@ def test_deferred_children_behind_seed_handle_not_retired(tmp_path):
 
 
 def test_repeated_cycles_do_not_grow_job_registry(tmp_path):
-    """P2-2: repeated fetch/verify cycles must not accumulate empty jobs."""
+    """Repeated fetch/verify cycles must not accumulate empty jobs."""
     manager = make_manager(tmp_path)
     session, lt = FakeSession(), FakeLt(num_files=1)
     infohash = "6" * 40
@@ -840,7 +839,7 @@ def test_seed_tick_stops_at_target_and_drops_snapshot(tmp_path):
 
 
 def test_seed_cleanup_drops_stale_verified_entries(tmp_path):
-    """P2-a: cleanup=True pops the torrent's _verified entries (data is gone);
+    """cleanup=True pops the torrent's _verified entries (data is gone);
     cleanup=False keeps entry/manifest/data for resume/serving; siblings are
     unaffected either way."""
     manager = make_manager(tmp_path)
@@ -890,7 +889,7 @@ def test_negative_cache_exact_key(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Torrent path conventions (P0-2: fs.file_path is root-name-prefixed for
+# Torrent path conventions: fs.file_path is root-name-prefixed for
 # multi-file torrents; HF-relative paths strip the root dir)
 # ---------------------------------------------------------------------------
 
@@ -993,7 +992,7 @@ def test_hash_child_file_uses_torrent_root_disk_path(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# P0-1: verified downloads must survive verification (manifest write off-loop)
+# Verified downloads must survive verification (manifest write off-loop)
 # ---------------------------------------------------------------------------
 
 def _make_verified_child(tmp_path, infohash="1" * 40, payload=b"real-payload"):
@@ -1109,7 +1108,7 @@ def test_manifest_write_failure_keeps_verified_data(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# P0-3: repeated GETs must not re-resolve / re-hash; negative cache consulted
+# Repeated GETs must not re-resolve / re-hash; negative cache consulted
 # ---------------------------------------------------------------------------
 
 def _make_available(manager):
@@ -1355,7 +1354,7 @@ def test_torrent_error_fails_active_child(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# P1-5: seed handle + fetch for the same infohash must not wedge the queue
+# Seed handle + fetch for the same infohash must not wedge the queue
 # ---------------------------------------------------------------------------
 
 def test_fetch_child_evicts_forever_seed_and_proceeds(tmp_path):
@@ -1422,7 +1421,7 @@ def test_fetch_child_completes_and_leaves_no_orphans(tmp_path):
     assert len(session.added) == 1
 
     # Child finishes: interest released, nothing orphaned. The fetch handle
-    # is dropped first, as the alert chain does before retirement (P2-2).
+    # is dropped first, as the alert chain does before retirement.
     job.handle = None
     manager._finish_child(job, child, ok=True)
     assert manager._interest == {}
@@ -1528,7 +1527,7 @@ def test_add_torrent_exception_does_not_wedge_queue(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# P0-5: disable/enable toggle lifecycle (off must not kill the engine forever)
+# Disable/enable toggle lifecycle (off must not kill the engine forever)
 # ---------------------------------------------------------------------------
 
 def _fake_session_main(self) -> None:

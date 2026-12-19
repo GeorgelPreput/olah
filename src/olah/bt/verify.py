@@ -67,7 +67,7 @@ def validate_relative_path(rel_path: str) -> str:
         raise PathSafetyError(f"drive prefix: {rel_path!r}")
     parts = rel_path.split("/")
     for part in parts:
-        if part == "" :
+        if part == "":
             raise PathSafetyError(f"empty segment: {rel_path!r}")
         if part in (".", ".."):
             raise PathSafetyError(f"dot segment {part!r} in path: {rel_path!r}")

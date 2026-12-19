@@ -64,9 +64,9 @@ def parse_seed_ratio_env(value: Optional[str]) -> Optional[int]:
 def validate_startup_env(strict_seed_ratio: bool = True) -> None:
     """Validate env overrides before startup creates any resource.
 
-    Invalid USE_BT always raises; on PR1 (strict_seed_ratio=False) an invalid
+    Invalid USE_BT always raises; with strict_seed_ratio=False an invalid
     BT_SEED_RATIO only warns, matching the accepted-but-ignored seed-ratio
-    scope there.
+    scope of that configuration.
     """
     parse_use_bt_env(os.environ.get("USE_BT"))
     raw_ratio = os.environ.get("BT_SEED_RATIO")
@@ -78,7 +78,7 @@ def validate_startup_env(strict_seed_ratio: bool = True) -> None:
         try:
             parse_seed_ratio_env(raw_ratio)
         except ValueError as e:
-            logger.warning(f"Ignoring BT_SEED_RATIO (seeding lands in PR2): {e}")
+            logger.warning(f"Ignoring BT_SEED_RATIO: {e}")
 
 
 class BtSettings:

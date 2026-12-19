@@ -5,7 +5,7 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT.
 
-"""Deterministic multithreaded regression tests for P1-8b.
+"""Deterministic multithreaded regression tests.
 
 The engine/session thread mutates ``_torrent_jobs``/``_interest``/job fields
 and the seed-handle dicts; request threads read/iterate the same state under
@@ -116,7 +116,7 @@ def _reader(manager, stop, errors):
 def test_shared_state_reads_survive_concurrent_engine_mutation(tmp_path):
     """Engine-thread mutations must never race the locked readers.
 
-    Before the P1-8b fix this raised "dictionary changed size during
+    Before the fix this raised "dictionary changed size during
     iteration" in status() while the engine thread added/removed jobs.
     """
     manager = make_manager(tmp_path)

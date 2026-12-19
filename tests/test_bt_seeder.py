@@ -97,7 +97,7 @@ class FakeManager:
         self.seeded = []
         self.removed = []
         self.prepared = None  # (infohash, -1) or raising
-        # P1-2 fakes: infohashes with live engine state (fetch job/child,
+        # Fakes: infohashes with live engine state (fetch job/child,
         # seed handle, verified manifest) and the add_seed_torrent result.
         self.live_state: set = set()
         self.add_seed_result = 0
@@ -255,7 +255,7 @@ def test_materialize_zero_byte(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# P1-7: SHA verification is mandatory (quoted etags are the on-disk reality)
+# SHA verification is mandatory (quoted etags are the on-disk reality)
 # ---------------------------------------------------------------------------
 
 def test_cache_sha_from_meta_recognizes_quoted_etag(tmp_path):
@@ -272,7 +272,7 @@ def test_cache_sha_from_meta_recognizes_quoted_etag(tmp_path):
 
 
 def test_materialize_without_trusted_digest_refuses(tmp_path):
-    """P1-7: no trusted digest -> nothing is materialized, nothing is seeded."""
+    """No trusted digest -> nothing is materialized, nothing is seeded."""
     payload = b"hello world payload"
     infohash = "5" * 40
     cache_dir = str(tmp_path / "repos" / "files" / "models" / "org" / "repo" / "resolve" / COMMIT / "model.bin")
@@ -292,7 +292,7 @@ def test_materialize_without_trusted_digest_refuses(tmp_path):
 
 
 def test_materialize_zero_byte_wrong_digest_refuses(tmp_path):
-    """P1-7: zero-byte files are verified too (sha256 of empty bytes)."""
+    """Zero-byte files are verified too (sha256 of empty bytes)."""
     ctx = _materialize_ctx(tmp_path, b"", "f" * 64, file_path="empty.bin")
     manager = FakeManager(tmp_path)
     seeder = _seeder(manager)
@@ -302,7 +302,7 @@ def test_materialize_zero_byte_wrong_digest_refuses(tmp_path):
 
 
 def test_materialize_reverifies_pre_existing_file(tmp_path):
-    """P1-7: a same-size file from a prior (possibly pre-fix) run is
+    """A same-size file from a prior (possibly pre-fix) run is
     re-verified; a corrupt copy is replaced with verified cache bytes."""
     payload = b"hello world payload"
     infohash = "7" * 40
@@ -319,7 +319,7 @@ def test_materialize_reverifies_pre_existing_file(tmp_path):
 
 @pytest.mark.asyncio
 async def test_maybe_seed_refuses_when_no_trusted_digest(tmp_path):
-    """P1-7: cache oid unusable and the listing carries no sha256 -> the
+    """Cache oid unusable and the listing carries no sha256 -> the
     torrent is never seeded."""
     payload = b"hello world payload"
     cache_dir = str(tmp_path / "repos" / "files" / "models" / "org" / "repo" / "resolve" / COMMIT / "model.bin")
@@ -345,7 +345,7 @@ async def test_maybe_seed_refuses_when_no_trusted_digest(tmp_path):
 
 @pytest.mark.asyncio
 async def test_maybe_seed_falls_back_to_listing_sha256(tmp_path):
-    """P1-7: when the cache etag is not a digest, the listing's file sha256
+    """When the cache etag is not a digest, the listing's file sha256
     is the trusted expected digest and materialization verifies against it."""
     payload = b"hello world payload"
     cache_dir = str(tmp_path / "repos" / "files" / "models" / "org" / "repo" / "resolve" / COMMIT / "model.bin")
@@ -488,7 +488,7 @@ async def test_maybe_seed_skips_root_prefixed_pad_entries(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# P1-B: pre-existing (non-cache) files are trusted only when verified
+# Pre-existing (non-cache) files are trusted only when verified
 # ---------------------------------------------------------------------------
 
 def _swarm_torrent(manager, infohash, entries, root):
@@ -649,12 +649,12 @@ async def test_preexisting_stale_manifest_rehash_rejects_corrupt(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# P1-2: failure paths must never delete live/shared BT data
+# Failure paths must never delete live/shared BT data
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
 async def test_failure_preserves_data_when_fetch_active(tmp_path):
-    """P1-2: shard 2 mid-fetch (live engine state) + shard 1 complete in
+    """Shard 2 mid-fetch (live engine state) + shard 1 complete in
     cache: a failed seed attempt must not delete partial/verified siblings."""
     payload = b"hello world payload"
     ctx = _materialize_ctx(tmp_path, payload, SHA, file_path="model.bin")
@@ -681,7 +681,7 @@ async def test_failure_preserves_data_when_fetch_active(tmp_path):
 
 @pytest.mark.asyncio
 async def test_already_seeding_deferral_preserves_files(tmp_path):
-    """P1-2: engine defers the seed (already seeding) after materialization:
+    """Engine defers the seed (already seeding) after materialization:
     the materialized files must survive."""
     payload = b"hello world payload"
     ctx = _materialize_ctx(tmp_path, payload, SHA, file_path="model.bin")
@@ -704,7 +704,7 @@ async def test_already_seeding_deferral_preserves_files(tmp_path):
 
 @pytest.mark.asyncio
 async def test_materialization_failure_removes_only_created(tmp_path):
-    """P1-2: true materialization failure with no engine state removes only
+    """True materialization failure with no engine state removes only
     this attempt's files; pre-existing data and staging temps are handled."""
     payload = b"hello world payload"
     ctx_ok = _materialize_ctx(tmp_path, payload, SHA, file_path="model.bin")
@@ -731,7 +731,7 @@ async def test_materialization_failure_removes_only_created(tmp_path):
 
 @pytest.mark.asyncio
 async def test_verified_manifest_state_preserves_verified_files(tmp_path):
-    """P1-2: verified manifest state for the infohash preserves verified
+    """Verified manifest state for the infohash preserves verified
     sibling files through a failed seed attempt."""
     payload = b"hello world payload"
     ctx = _materialize_ctx(tmp_path, payload, SHA, file_path="model.bin")
@@ -818,7 +818,7 @@ def test_cache_eviction_never_touches_bt_dir(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# P1-3: seeding resumes after restart (state rehydration)
+# Seeding resumes after restart (state rehydration)
 # ---------------------------------------------------------------------------
 
 class FakeProvider:
@@ -962,7 +962,7 @@ def test_v1_state_still_loads(tmp_path):
 
 @pytest.mark.asyncio
 async def test_unrestored_entry_does_not_block_scanning(tmp_path):
-    """P1-3: a state entry without an active handle must not permanently
+    """A state entry without an active handle must not permanently
     block the scan from re-seeding that torrent."""
     payload = b"hello world payload"
     ctx = _materialize_ctx(tmp_path, payload, SHA, file_path="model.bin")
@@ -988,7 +988,7 @@ async def test_unrestored_entry_does_not_block_scanning(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Provider wiring (P0-1 regression: per-scan factory raised ImportError)
+# Provider wiring (regression: per-scan factory raised ImportError)
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
@@ -1017,7 +1017,7 @@ async def test_seed_candidates_uses_manager_providers(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# P1-1: blocking walk/materialization must not starve the event loop
+# Blocking walk/materialization must not starve the event loop
 # ---------------------------------------------------------------------------
 
 async def _run_with_heartbeat(coro):
@@ -1107,7 +1107,7 @@ async def test_scan_prefers_manager_io_executor(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# P1-A: all heavy seeder work (prepare/parse/stats/cleanup) off the loop
+# All heavy seeder work (prepare/parse/stats/cleanup) off the loop
 # ---------------------------------------------------------------------------
 
 class RecordingExecutor(concurrent.futures.ThreadPoolExecutor):
@@ -1124,7 +1124,7 @@ class RecordingExecutor(concurrent.futures.ThreadPoolExecutor):
 
 @pytest.mark.asyncio
 async def test_maybe_seed_prepare_does_not_starve_event_loop(tmp_path):
-    """A blocking engine._prepare_torrent must run off-loop (P1-A)."""
+    """A blocking engine._prepare_torrent must run off-loop."""
     manager = FakeManager(tmp_path)
 
     def slow_prepare(listing, torrent_bytes, ctx):
@@ -1143,7 +1143,7 @@ async def test_maybe_seed_prepare_does_not_starve_event_loop(tmp_path):
 
 @pytest.mark.asyncio
 async def test_maybe_seed_torrent_parse_does_not_starve_event_loop(tmp_path):
-    """A blocking torrent parse must run off-loop via _run_io (P1-A); no
+    """A blocking torrent parse must run off-loop via _run_io; no
     per-call executor may block the loop on .result()."""
     manager = FakeManager(tmp_path)
     manager.prepared = ("1" * 40, -1, None)
@@ -1163,7 +1163,7 @@ async def test_maybe_seed_torrent_parse_does_not_starve_event_loop(tmp_path):
 
 @pytest.mark.asyncio
 async def test_rehydrate_files_intact_does_not_starve_event_loop(tmp_path):
-    """A blocking _files_intact stat walk must run off-loop (P1-A)."""
+    """A blocking _files_intact stat walk must run off-loop."""
     manager = FakeManager(tmp_path)
     manager.prepared = ("1" * 40, -1, None)
     manager.providers = {"pirateface": FakeProvider()}
@@ -1187,7 +1187,7 @@ async def test_rehydrate_files_intact_does_not_starve_event_loop(tmp_path):
 @pytest.mark.asyncio
 async def test_cleanup_failed_attempt_does_not_starve_event_loop(tmp_path, monkeypatch):
     """Blocking created-files cleanup (os.remove/rmdir walk) must run
-    off-loop (P1-A). Patches the blocking syscall itself, so a sync cleanup
+    off-loop. Patches the blocking syscall itself, so a sync cleanup
     on the loop stalls the heartbeat while a dispatched one cannot."""
     payload = b"hello world payload"
     ctx = _materialize_ctx(tmp_path, payload, SHA)
@@ -1216,7 +1216,7 @@ async def test_cleanup_failed_attempt_does_not_starve_event_loop(tmp_path, monke
 
 @pytest.mark.asyncio
 async def test_maybe_seed_heavy_work_uses_manager_io_executor(tmp_path):
-    """P1-A: prepare/parse/stats/materialize run on the manager's bounded
+    """Prepare/parse/stats/materialize run on the manager's bounded
     I/O executor (no per-call ThreadPoolExecutor anywhere)."""
     payload = b"hello world payload"
     ctx = _materialize_ctx(tmp_path, payload, SHA)
@@ -1241,7 +1241,7 @@ async def test_maybe_seed_heavy_work_uses_manager_io_executor(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# P1-C: swarm-origin seeding from verified manifests under the BT dir
+# Swarm-origin seeding from verified manifests under the BT dir
 # ---------------------------------------------------------------------------
 
 SWARM_IH = "1" * 40
@@ -1461,7 +1461,7 @@ async def test_swarm_prefers_listing_matching_verified_infohash(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# P2-1: seeding visibility in manager status
+# Seeding visibility in manager status
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio

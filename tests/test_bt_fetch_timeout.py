@@ -5,7 +5,7 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT.
 
-"""P1-8a: bounded stall timeout for active fetch children (fakes only, no
+"""Bounded stall timeout for active fetch children (fakes only, no
 libtorrent, no network).
 
 Covers: a stalled active child times out (tiny bt_fetch_timeout), releases

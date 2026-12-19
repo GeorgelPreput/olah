@@ -99,7 +99,7 @@ async def post_bt_settings(request: Request):
             return JSONResponse({"error": f"Unknown field: {key}"}, status_code=400)
 
     if use_bt is None and seed_ratio is None:
-        # Nothing to apply (e.g. PR1 ignored a seed_ratio): report current state.
+        # Nothing to apply (e.g. an ignored seed_ratio): report current state.
         return JSONResponse(manager.api_status())
 
     try:
