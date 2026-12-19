@@ -153,12 +153,12 @@ def test_stalled_active_child_times_out_and_schedules_sibling(tmp_path):
     assert job.active_since is not None  # timer started on activation
 
     # First tick records the progress baseline (no stall yet).
-    manager._fetch_timeout_tick(session, _FakeLt())
+    manager._fetch_timeout_tick(session)
     assert job.active_progress == 0
 
     # Dead swarm: rewind the timer past the (tiny) window; no progress comes.
     job.active_since = time.monotonic() - 3600
-    manager._fetch_timeout_tick(session, _FakeLt())
+    manager._fetch_timeout_tick(session)
 
     assert job.active is None  # failed transiently, no zombie handle
     assert job.handle is None
@@ -184,13 +184,13 @@ def test_progress_resets_stall_timer(tmp_path):
     # Stale clock, but the first tick records a fresh progress baseline.
     job.active_since = time.monotonic() - 3600
     handle.downloaded = 100
-    manager._fetch_timeout_tick(session, _FakeLt())
+    manager._fetch_timeout_tick(session)
     assert job.active is c1  # progress rescued the child
     assert job.active_progress == 100
     assert job.active_since > time.monotonic() - 5  # window restarted
 
     # No new progress inside the fresh window: no failure.
-    manager._fetch_timeout_tick(session, _FakeLt())
+    manager._fetch_timeout_tick(session)
     assert job.active is c1
     with pytest.raises(queue.Empty):
         manager._cmd_queue.get_nowait()
@@ -205,7 +205,7 @@ def test_completed_child_clears_timer_before_deadline(tmp_path):
     assert job.active_since is None and job.active_progress is None  # cleared
     # Even a bogus stale timestamp cannot fire: no active child to time out.
     job.active_since = time.monotonic() - 3600
-    manager._fetch_timeout_tick(session, _FakeLt())
+    manager._fetch_timeout_tick(session)
     assert manager._cmd_queue.qsize() == 0
 
 
@@ -217,7 +217,7 @@ def test_timeout_ignores_non_fetching_states(tmp_path):
     # Alert-driven tail (flush/resume/remove/verify) is never a stall.
     job.state = TorrentJobState.FLUSHING
     job.active_since = time.monotonic() - 3600
-    manager._fetch_timeout_tick(session, _FakeLt())
+    manager._fetch_timeout_tick(session)
     assert job.active is c1  # untouched
     assert manager._cmd_queue.qsize() == 0
 
@@ -231,9 +231,9 @@ def test_timeout_keeps_data_and_never_negative_caches(tmp_path):
     os.makedirs(os.path.dirname(data_file), exist_ok=True)
     with open(data_file, "wb") as f:
         f.write(b"partial")
-    manager._fetch_timeout_tick(session, _FakeLt())  # baseline recorded
+    manager._fetch_timeout_tick(session)  # baseline recorded
     job.active_since = time.monotonic() - 3600
-    manager._fetch_timeout_tick(session, _FakeLt())  # stall fires
+    manager._fetch_timeout_tick(session)  # stall fires
 
     assert job.active is None  # sanity: the stall actually fired
     assert os.path.exists(data_file)  # verified/partial data preserved
@@ -254,7 +254,7 @@ def test_timeout_disabled_when_zero(tmp_path):
     session = _FakeSession()
     _activate(manager, session, job, c1)
     job.active_since = time.monotonic() - 3600
-    manager._fetch_timeout_tick(session, _FakeLt())
+    manager._fetch_timeout_tick(session)
     assert job.active is c1  # 0 disables the stall timeout
     assert manager._cmd_queue.qsize() == 0
 
@@ -265,10 +265,10 @@ def test_teardown_cancels_overdue_timers(tmp_path):
     session = _FakeSession()
     _activate(manager, session, job, c1)
     job.active_since = time.monotonic() - 3600  # overdue when disable/shutdown hits
-    manager._teardown_session(session, None)
+    manager._teardown_session(session)
 
     assert manager._torrent_jobs == {}
     assert manager._interest == {}
     # The overdue timer can never fire afterwards: the tick finds no jobs.
-    manager._fetch_timeout_tick(session, _FakeLt())
+    manager._fetch_timeout_tick(session)
     assert manager._cmd_queue.qsize() == 0

@@ -476,7 +476,7 @@ def test_cancel_child_by_key_removes_queued_child(tmp_path):
     manager._interest[c2.ctx.dedup_key()] = 1
 
     # Queued (not active) child cancelled: removed from queue + interest.
-    manager._cancel_child_by_key(None, None, c2.ctx.dedup_key(), 0)
+    manager._cancel_child_by_key(None, c2.ctx.dedup_key(), 0)
     assert len(job.children) == 1
     assert c2.ctx.dedup_key() not in manager._interest
 
@@ -542,7 +542,7 @@ def test_sha_mismatch_child_retires_empty_job(tmp_path):
     manager._torrent_jobs[job.infohash_v1] = job
     manager._interest[child.ctx.dedup_key()] = 1
 
-    manager._handle_sha_mismatch(_RemoveSession(), None, job, child, "sha mismatch")
+    manager._handle_sha_mismatch(job, child, "sha mismatch")
 
     assert job.infohash_v1 not in manager._torrent_jobs
     assert child.ctx.dedup_key() not in manager._interest
@@ -574,7 +574,7 @@ def test_sha_mismatch_keeps_verified_sibling(tmp_path):
     open(os.path.join(data_dir, "b.bin"), "w").close()
     manager._verified[good.ctx.dedup_key()] = _verified_entry(manager, ih, good.ctx)
 
-    manager._handle_sha_mismatch(_RemoveSession(), None, job, bad, "sha mismatch")
+    manager._handle_sha_mismatch(job, bad, "sha mismatch")
 
     # Offending file + its manifest are gone; sibling file, manifest and
     # verified entry survive.
@@ -602,7 +602,7 @@ def test_sha_mismatch_prunes_only_empty_dirs(tmp_path):
     open(os.path.join(data_dir, "b.bin"), "w").close()
     manager._verified[good.ctx.dedup_key()] = _verified_entry(manager, ih, good.ctx)
 
-    manager._handle_sha_mismatch(_RemoveSession(), None, job, bad, "sha mismatch")
+    manager._handle_sha_mismatch(job, bad, "sha mismatch")
 
     assert not os.path.exists(os.path.join(data_dir, "sub"))
     assert os.path.exists(os.path.join(data_dir, "b.bin"))
@@ -622,7 +622,7 @@ def test_sha_mismatch_cleans_dir_without_live_state(tmp_path):
     os.makedirs(data_dir, exist_ok=True)
     open(os.path.join(data_dir, "a.bin"), "w").close()
 
-    manager._handle_sha_mismatch(_RemoveSession(), None, job, child, "sha mismatch")
+    manager._handle_sha_mismatch(job, child, "sha mismatch")
 
     assert not os.path.exists(data_dir)
     assert ih not in manager._torrent_jobs
@@ -642,7 +642,7 @@ def test_sha_mismatch_live_handle_prevents_dir_removal(tmp_path):
     os.makedirs(data_dir, exist_ok=True)
     open(os.path.join(data_dir, "a.bin"), "w").close()
 
-    manager._handle_sha_mismatch(_RemoveSession(), None, job, child, "sha mismatch")
+    manager._handle_sha_mismatch(job, child, "sha mismatch")
 
     # Offending file still deleted, but the data dir and the live job
     # (handle attached) survive instead of being torn down.
@@ -666,7 +666,7 @@ def test_sha_mismatch_seed_handle_only_prevents_dir_removal(tmp_path):
     os.makedirs(data_dir, exist_ok=True)
     open(os.path.join(data_dir, "a.bin"), "w").close()
 
-    manager._handle_sha_mismatch(_RemoveSession(), None, job, child, "sha mismatch")
+    manager._handle_sha_mismatch(job, child, "sha mismatch")
 
     assert not os.path.exists(os.path.join(data_dir, "a.bin"))
     assert os.path.exists(data_dir)
@@ -915,7 +915,7 @@ def test_seed_tick_updates_ratio_snapshot(tmp_path):
 
     manager._start_seed(_Session(), _FakeAddLt(), ih, b"t")
     handle.upload = 1100  # 200 non-pad bytes uploaded since add
-    manager._seed_tick(None, None)
+    manager._seed_tick(None)
     entry = [j for j in manager.status()["jobs"] if j["infohash"] == ih][0]
     assert entry["uploaded_bytes"] == 200
     assert entry["downloaded_bytes"] == 25
@@ -938,7 +938,7 @@ def test_seed_tick_stops_at_target_and_drops_snapshot(tmp_path):
     handle.upload = 3300  # (3300-700)/200 = 13 >= seed_ratio 2
     manager._loop = asyncio.new_event_loop()
     try:
-        manager._seed_tick(None, None)
+        manager._seed_tick(None)
     finally:
         manager._loop.close()
     with manager._state_lock:
@@ -971,14 +971,14 @@ def test_seed_cleanup_drops_stale_verified_entries(tmp_path):
     manager._start_seed(_Session(), _FakeAddLt(), ih, b"t")
 
     # cleanup=False: entry, manifest and data survive for resume/serving.
-    assert manager._remove_seed_handle(_Session(), _FakeAddLt(), ih, cleanup=False)
+    assert manager._remove_seed_handle(_Session(), ih, cleanup=False)
     assert manager._verified[ctx.dedup_key()]["infohash_v1"] == ih
     assert os.path.exists(manager.verified_manifest_path(ih, ctx))
     assert os.path.exists(manager.torrents_dir(ih))
 
     # cleanup=True: verified entries for this infohash are popped.
     manager._start_seed(_Session(), _FakeAddLt(), ih, b"t")
-    assert manager._remove_seed_handle(_Session(), _FakeAddLt(), ih, cleanup=True)
+    assert manager._remove_seed_handle(_Session(), ih, cleanup=True)
     assert ctx.dedup_key() not in manager._verified
     assert manager.get_verified(ctx) is None
     assert not os.path.exists(manager.verified_manifest_path(ih, ctx))
@@ -1557,12 +1557,12 @@ def test_alert_chain_advances_fetching_to_removed(tmp_path):
     _FakeHandle.calls = []
 
     # Each alert delivers a fresh wrapper object with equal infohash.
-    manager._on_torrent_finished(session, None, _FakeHandle("a" * 40))
+    manager._on_torrent_finished(_FakeHandle("a" * 40))
     assert job.state == TorrentJobState.FLUSHING
     assert ("pause",) in _FakeHandle.calls
     assert ("flush",) in _FakeHandle.calls
 
-    manager._on_cache_flushed(session, None, _FakeHandle("a" * 40))
+    manager._on_cache_flushed(_FakeHandle("a" * 40))
     assert job.state == TorrentJobState.SAVING_RESUME
     assert ("save_resume",) in _FakeHandle.calls
 
@@ -1961,7 +1961,7 @@ def test_teardown_clears_seed_handles_and_forgets(tmp_path):
             abort=lambda: None,
         )
 
-        manager._teardown_session(session, None)
+        manager._teardown_session(session)
         await asyncio.sleep(0)  # let call_soon_threadsafe callbacks run
 
         assert manager._seed_handles == {}

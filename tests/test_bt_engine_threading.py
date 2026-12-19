@@ -159,7 +159,7 @@ def _mutator(manager, stop, errors):
             infohash = f"{i % POOL:040x}"
             job = manager._torrent_jobs.get(infohash)
             if job is not None:
-                manager._retire_job(session, lt, job)
+                manager._retire_job(job)
             manager._start_child(
                 session, lt, infohash, make_listing(infohash), b"t",
                 make_ctx(path=f"churn{i}.bin"), 0, f"root/churn{i}.bin", 1,
@@ -168,8 +168,8 @@ def _mutator(manager, stop, errors):
             # the drain rule passes and handles are really added/removed).
             seed_ih = f"{1000 + (i % POOL):040x}"
             manager._start_seed(session, lt, seed_ih, b"t")
-            manager._remove_seed_handle(session, lt, seed_ih, False)
-        manager._teardown_session(session, lt)
+            manager._remove_seed_handle(session, seed_ih, False)
+        manager._teardown_session(session)
     except Exception as e:  # pragma: no cover - failure path
         errors.append(("mutator", e))
     finally:
