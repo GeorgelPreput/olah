@@ -116,6 +116,22 @@ def hf_relative_path(torrent_path: str, root_name: str) -> str:
     return torrent_path
 
 
+def file_entries(fs) -> List[Tuple[str, int, int]]:
+    """File storage -> [(path, size, flags), ...] in libtorrent index order.
+
+    The getattr(.value) fallback must stay: test fakes raise on int(),
+    real libtorrent returns plain ints.
+    """
+    entries = []
+    for i in range(fs.num_files()):
+        try:
+            flags = int(fs.file_flags(i))
+        except Exception:
+            flags = int(getattr(fs.file_flags(i), "value", 0))
+        entries.append((fs.file_path(i), fs.file_size(i), flags))
+    return entries
+
+
 def validate_torrent_entries(entries: List[Tuple[str, int, int]], save_path: str) -> List[str]:
     """Validate every torrent file entry; return validated relative paths.
 

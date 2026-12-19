@@ -649,14 +649,7 @@ class BtManager:
         if listing.infohash_v1 and sha.lower() != listing.infohash_v1.lower():
             raise ValueError(f"infohash mismatch: listing {listing.infohash_v1} vs torrent {sha}")
         fs = ti.files()
-        entries = []
-        for i in range(fs.num_files()):
-            flags = 0
-            try:
-                flags = int(fs.file_flags(i))
-            except Exception:
-                flags = int(getattr(fs.file_flags(i), "value", 0))
-            entries.append((fs.file_path(i), fs.file_size(i), flags))
+        entries = bt_verify.file_entries(fs)
         save_path = self.torrents_dir(sha.lower())
         validated = bt_verify.validate_torrent_entries(entries, save_path)
         target_index = -1
@@ -1013,12 +1006,12 @@ class BtManager:
                     self._retire_job(session, lt, job)
             return True
         if kind == "add_seed":
-            _, generation, infohash, torrent_bytes, listing, future = cmd
+            _, generation, infohash, torrent_bytes, future = cmd
             if generation != self._generation:
                 self._resolve_future(future, None)
                 return True
             try:
-                baseline = self._start_seed(session, lt, infohash, torrent_bytes, listing)
+                baseline = self._start_seed(session, lt, infohash, torrent_bytes)
                 self._resolve_future(future, baseline)
             except Exception as e:
                 logger.exception("BT failed to start seed handle")
@@ -1036,7 +1029,7 @@ class BtManager:
     # after every fetch child for the infohash is drained and its fetch handle
     # definitively removed, and every non-pad file is verified on disk.
 
-    def _start_seed(self, session, lt, infohash: str, torrent_bytes: bytes, listing) -> Optional[int]:
+    def _start_seed(self, session, lt, infohash: str, torrent_bytes: bytes) -> Optional[int]:
         with self._state_lock:
             if infohash in self._seed_handles:
                 return None  # already seeding
@@ -1075,15 +1068,10 @@ class BtManager:
         files: List[str] = []
         try:
             fs = handle.torrent_file().files()
-            for i in range(fs.num_files()):
-                flags = 0
-                try:
-                    flags = int(fs.file_flags(i))
-                except Exception:
-                    flags = int(getattr(fs.file_flags(i), "value", 0))
-                if not bt_verify.is_pad_entry(fs.file_path(i), flags):
-                    total += fs.file_size(i)
-                    files.append(fs.file_path(i))
+            for rel_path, size, flags in bt_verify.file_entries(fs):
+                if not bt_verify.is_pad_entry(rel_path, flags):
+                    total += size
+                    files.append(rel_path)
         except Exception:
             total = 0
             files = []
@@ -1211,7 +1199,7 @@ class BtManager:
             except Exception:
                 logger.exception("BT seeder state update failed")
 
-    async def add_seed_torrent(self, infohash: str, torrent_bytes: bytes, listing) -> Optional[int]:
+    async def add_seed_torrent(self, infohash: str, torrent_bytes: bytes) -> Optional[int]:
         """Add a separate seed handle; returns its upload baseline, or None."""
         if self._loop is None:
             return None
@@ -1219,7 +1207,7 @@ class BtManager:
         if not self._register_future(future):
             return None  # engine disabled/dead: nothing would consume this
         self._cmd_queue.put(
-            ("add_seed", self._generation, infohash, torrent_bytes, listing, future)
+            ("add_seed", self._generation, infohash, torrent_bytes, future)
         )
         result = await future
         if isinstance(result, Exception):
@@ -1353,7 +1341,7 @@ class BtManager:
             # torrent error, which releases interest and schedules the next
             # child. Retrievable by a later GET (no negative cache here).
             logger.warning(f"BT fetch add failed for {job.infohash_v1}: {e}")
-            self._fail_child(session, job, child, str(e))
+            self._fail_child(session, job, child)
             return
         # Force ALL priorities zero, enable only the active file, then resume.
         num_files = atp.ti.files().num_files() if atp.ti is not None else 0
@@ -1491,9 +1479,9 @@ class BtManager:
             child = job.active
             job.error = message
         if child is not None:
-            self._fail_child(session, job, child, message)
+            self._fail_child(session, job, child)
 
-    def _fail_child(self, session, job: TorrentJob, child: FetchChild, message: str) -> None:
+    def _fail_child(self, session, job: TorrentJob, child: FetchChild) -> None:
         """Engine-thread failure: drop the handle like cancel, fail the child.
 
         No negative cache: torrent errors (tracker/unreachable peer) are
@@ -1554,7 +1542,7 @@ class BtManager:
                     f"BT fetch stalled for {job.infohash_v1}:{child.ctx.file_path}: "
                     f"no download progress for {timeout}s; failing child (transient)"
                 )
-                self._fail_child(session, job, child, f"fetch stalled: no download progress for {timeout}s")
+                self._fail_child(session, job, child)
 
     def _hash_child_file(self, job: TorrentJob, child: FetchChild) -> Dict[str, Any]:
         """Hash the downloaded file from the exact disk path libtorrent wrote.

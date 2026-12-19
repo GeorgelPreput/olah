@@ -115,7 +115,7 @@ class FakeManager:
             raise ValueError("rejected")
         return self.prepared
 
-    async def add_seed_torrent(self, infohash, torrent_bytes, listing):
+    async def add_seed_torrent(self, infohash, torrent_bytes):
         self.seeded.append(infohash)
         return self.add_seed_result
 
@@ -336,7 +336,7 @@ async def test_maybe_seed_refuses_when_no_trusted_digest(tmp_path):
         "model.bin",
     )
     listing = make_listing(files=[TorrentFile(path="model.bin", size=len(payload), sha256=None)])
-    seeded = await seeder._maybe_seed(listing, b"t", [ctx], seed_ratio=1)
+    seeded = await seeder._maybe_seed(listing, b"t", [ctx])
     assert seeded is False
     assert manager.seeded == []
     assert not (Path(manager.torrents_dir("1" * 40)) / "model.bin").exists()
@@ -362,7 +362,7 @@ async def test_maybe_seed_falls_back_to_listing_sha256(tmp_path):
         "model.bin",
     )
     listing = make_listing(files=[TorrentFile(path="model.bin", size=len(payload), sha256=SHA)])
-    seeded = await seeder._maybe_seed(listing, b"t", [ctx], seed_ratio=1)
+    seeded = await seeder._maybe_seed(listing, b"t", [ctx])
     assert seeded is True
     assert manager.seeded == ["1" * 40]
     assert (Path(manager.torrents_dir("1" * 40)) / "model.bin").read_bytes() == payload
@@ -386,7 +386,7 @@ async def test_maybe_seed_requires_every_file(tmp_path):
     # Engine enforces path validation; simulate torrent entries via the fake:
     # _maybe_seed walks listing entries through engine._prepare_torrent only
     # for the gate, then checks each listed file exists/materializes.
-    seeded = await seeder._maybe_seed(listing, b"t", [ctx], seed_ratio=1)
+    seeded = await seeder._maybe_seed(listing, b"t", [ctx])
     assert seeded is False
     assert manager.seeded == []
 
@@ -414,7 +414,7 @@ async def test_maybe_seed_matches_hf_relative_under_root_dir(tmp_path):
         root,
     )
     listing = make_listing()
-    seeded = await seeder._maybe_seed(listing, b"t", [ctx1, ctx2], seed_ratio=1)
+    seeded = await seeder._maybe_seed(listing, b"t", [ctx1, ctx2])
     assert seeded is True
     assert manager.seeded == ["1" * 40]
     # Files written at the full disk path libtorrent expects.
@@ -439,7 +439,7 @@ async def test_maybe_seed_single_file_adds_seed_and_state(tmp_path):
     )
     listing = make_listing()
     # The torrent's single file is materialized from the complete cache.
-    seeded = await seeder._maybe_seed(listing, b"t", [ctx], seed_ratio=1)
+    seeded = await seeder._maybe_seed(listing, b"t", [ctx])
     assert seeded is True
     assert manager.seeded == ["1" * 40]
     assert seeder._state["1" * 40]["origin"] == "hf"
@@ -475,7 +475,7 @@ async def test_maybe_seed_skips_root_prefixed_pad_entries(tmp_path):
         root,
     )
     listing = make_listing()
-    seeded = await seeder._maybe_seed(listing, b"t", [ctx1, ctx2], seed_ratio=1)
+    seeded = await seeder._maybe_seed(listing, b"t", [ctx1, ctx2])
     assert seeded is True
     assert manager.seeded == ["1" * 40]
     base = Path(manager.torrents_dir("1" * 40)) / root
@@ -514,7 +514,7 @@ async def test_preexisting_file_correct_size_and_sha_accepted(tmp_path):
     manager = FakeManager(tmp_path)
     seeder = _swarm_torrent(manager, "1" * 40, [("model.bin", len(payload), 0)], "model.bin")
     _write_preexisting(manager, "1" * 40, "model.bin", payload)
-    seeded = await seeder._maybe_seed(make_listing(), b"t", [], seed_ratio=1)
+    seeded = await seeder._maybe_seed(make_listing(), b"t", [])
     assert seeded is True
     assert manager.seeded == ["1" * 40]
     assert seeder._state["1" * 40]["origin"] == "swarm"
@@ -528,7 +528,7 @@ async def test_preexisting_partial_file_rejected_and_preserved(tmp_path):
     manager = FakeManager(tmp_path)
     seeder = _swarm_torrent(manager, "1" * 40, [("model.bin", len(payload), 0)], "model.bin")
     partial = _write_preexisting(manager, "1" * 40, "model.bin", payload[:7])
-    seeded = await seeder._maybe_seed(make_listing(), b"t", [], seed_ratio=1)
+    seeded = await seeder._maybe_seed(make_listing(), b"t", [])
     assert seeded is False
     assert manager.seeded == []  # no seed handle, seed_mode never used
     assert partial.read_bytes() == payload[:7]
@@ -541,7 +541,7 @@ async def test_preexisting_same_size_corrupt_rejected(tmp_path):
     manager = FakeManager(tmp_path)
     seeder = _swarm_torrent(manager, "1" * 40, [("model.bin", len(payload), 0)], "model.bin")
     corrupt = _write_preexisting(manager, "1" * 40, "model.bin", b"x" * len(payload))
-    seeded = await seeder._maybe_seed(make_listing(), b"t", [], seed_ratio=1)
+    seeded = await seeder._maybe_seed(make_listing(), b"t", [])
     assert seeded is False
     assert manager.seeded == []
     assert corrupt.read_bytes() == b"x" * len(payload)
@@ -556,7 +556,7 @@ async def test_preexisting_no_trusted_digest_rejected(tmp_path):
     seeder = _swarm_torrent(manager, "1" * 40, [("model.bin", len(payload), 0)], "model.bin")
     file_path = _write_preexisting(manager, "1" * 40, "model.bin", payload)
     listing = make_listing(files=[TorrentFile(path="model.bin", size=len(payload), sha256=None)])
-    seeded = await seeder._maybe_seed(listing, b"t", [], seed_ratio=1)
+    seeded = await seeder._maybe_seed(listing, b"t", [])
     assert seeded is False
     assert manager.seeded == []
     assert file_path.read_bytes() == payload
@@ -571,7 +571,7 @@ async def test_preexisting_zero_byte_verified(tmp_path):
     seeder = _swarm_torrent(manager, "2" * 40, [("empty.bin", 0, 0)], "empty.bin")
     _write_preexisting(manager, "2" * 40, "empty.bin", b"")
     listing = make_listing(infohash="2" * 40, files=[TorrentFile(path="empty.bin", size=0, sha256=empty_sha)])
-    assert await seeder._maybe_seed(listing, b"t", [], seed_ratio=1) is True
+    assert await seeder._maybe_seed(listing, b"t", []) is True
     assert manager.seeded == ["2" * 40]
 
     # Wrong expected digest: same empty file must be rejected.
@@ -579,7 +579,7 @@ async def test_preexisting_zero_byte_verified(tmp_path):
     seeder2 = _swarm_torrent(manager2, "3" * 40, [("empty.bin", 0, 0)], "empty.bin")
     _write_preexisting(manager2, "3" * 40, "empty.bin", b"")
     bad = make_listing(infohash="3" * 40, files=[TorrentFile(path="empty.bin", size=0, sha256=SHA)])
-    assert await seeder2._maybe_seed(bad, b"t", [], seed_ratio=1) is False
+    assert await seeder2._maybe_seed(bad, b"t", []) is False
     assert manager2.seeded == []
 
 
@@ -608,7 +608,7 @@ async def test_preexisting_fresh_manifest_accepted_without_listing_sha(tmp_path)
         "block_digests": [],
     })
     listing = make_listing(files=[TorrentFile(path="model.bin", size=len(payload), sha256=None)])
-    seeded = await seeder._maybe_seed(listing, b"t", [], seed_ratio=1)
+    seeded = await seeder._maybe_seed(listing, b"t", [])
     assert seeded is True
     assert manager.seeded == ["1" * 40]
 
@@ -641,7 +641,7 @@ async def test_preexisting_stale_manifest_rehash_rejects_corrupt(tmp_path):
     # longer matches, so the fallback re-hash must reject the corrupt bytes.
     file_path.write_bytes(b"x" * len(payload))
     listing = make_listing(files=[TorrentFile(path="model.bin", size=len(payload), sha256=None)])
-    seeded = await seeder._maybe_seed(listing, b"t", [], seed_ratio=1)
+    seeded = await seeder._maybe_seed(listing, b"t", [])
     assert seeded is False
     assert manager.seeded == []
     assert file_path.read_bytes() == b"x" * len(payload)
@@ -670,7 +670,7 @@ async def test_failure_preserves_data_when_fetch_active(tmp_path):
     base = Path(manager.torrents_dir("1" * 40)) / root
     base.mkdir(parents=True)
     (base / "keep.bin").write_bytes(b"partial-fetch-data")
-    seeded = await seeder._maybe_seed(make_listing(), b"t", [ctx], seed_ratio=1)
+    seeded = await seeder._maybe_seed(make_listing(), b"t", [ctx])
     assert seeded is False
     assert manager.seeded == []
     # Live sibling data preserved; even this attempt's file is kept.
@@ -694,7 +694,7 @@ async def test_already_seeding_deferral_preserves_files(tmp_path):
         manager.torrents_dir("1" * 40),
         "model.bin",
     )
-    seeded = await seeder._maybe_seed(make_listing(), b"t", [ctx], seed_ratio=1)
+    seeded = await seeder._maybe_seed(make_listing(), b"t", [ctx])
     assert seeded is False
     assert manager.seeded == ["1" * 40]  # add was attempted
     assert (Path(manager.torrents_dir("1" * 40)) / "model.bin").read_bytes() == payload
@@ -720,7 +720,7 @@ async def test_materialization_failure_removes_only_created(tmp_path):
     base = Path(manager.torrents_dir("1" * 40)) / root
     base.mkdir(parents=True)
     (base / "pre.bin").write_bytes(b"pre-existing")
-    seeded = await seeder._maybe_seed(make_listing(), b"t", [ctx_ok, ctx_bad], seed_ratio=1)
+    seeded = await seeder._maybe_seed(make_listing(), b"t", [ctx_ok, ctx_bad])
     assert seeded is False
     # Only this attempt's file removed; pre-existing data and its dirs intact.
     assert not (base / "model.bin").exists()
@@ -747,7 +747,7 @@ async def test_verified_manifest_state_preserves_verified_files(tmp_path):
     base = Path(manager.torrents_dir("1" * 40)) / root
     base.mkdir(parents=True)
     (base / "verified.bin").write_bytes(b"verified-swarm-copy")
-    seeded = await seeder._maybe_seed(make_listing(), b"t", [ctx], seed_ratio=1)
+    seeded = await seeder._maybe_seed(make_listing(), b"t", [ctx])
     assert seeded is False
     assert (base / "verified.bin").read_bytes() == b"verified-swarm-copy"
 
@@ -980,7 +980,7 @@ async def test_unrestored_entry_does_not_block_scanning(tmp_path):
     seeder._torrent_paths = lambda engine, tb: (
         [("model.bin", len(payload), 0)], manager.torrents_dir("1" * 40), "model.bin",
     )
-    await seeder._seed_candidates({("models", "org/repo", COMMIT): [ctx]}, seed_ratio=1)
+    await seeder._seed_candidates({("models", "org/repo", COMMIT): [ctx]})
     assert manager.seeded == ["1" * 40]
     assert "1" * 40 in seeder._active_seeds
     assert seeder._state["1" * 40]["source"] == "pirateface"
@@ -1011,7 +1011,7 @@ async def test_seed_candidates_uses_manager_providers(tmp_path):
         repo_type="models", org="org", repo="repo", commit=COMMIT,
         file_path="model.bin", file_size=100, expected_sha256=SHA,
     )
-    await seeder._seed_candidates({("models", "org/repo", COMMIT): [ctx]}, seed_ratio=1)
+    await seeder._seed_candidates({("models", "org/repo", COMMIT): [ctx]})
     assert provider.calls == [("models", "org/repo", COMMIT)]
 
 
@@ -1133,7 +1133,7 @@ async def test_maybe_seed_prepare_does_not_starve_event_loop(tmp_path):
     manager._prepare_torrent = slow_prepare
     seeder = _seeder(manager)
     (result, beats) = await _run_with_heartbeat(
-        seeder._maybe_seed(make_listing(), b"t", [], seed_ratio=1)
+        seeder._maybe_seed(make_listing(), b"t", [])
     )
     assert result is False
     # Heartbeat kept ticking while prepare blocked a worker thread.
@@ -1154,7 +1154,7 @@ async def test_maybe_seed_torrent_parse_does_not_starve_event_loop(tmp_path):
 
     seeder._torrent_paths = slow_parse
     (result, beats) = await _run_with_heartbeat(
-        seeder._maybe_seed(make_listing(), b"t", [], seed_ratio=1)
+        seeder._maybe_seed(make_listing(), b"t", [])
     )
     assert result is False
     assert len(beats) >= 5
@@ -1206,7 +1206,7 @@ async def test_cleanup_failed_attempt_does_not_starve_event_loop(tmp_path, monke
 
     monkeypatch.setattr(os, "remove", slow_remove)
     (result, beats) = await _run_with_heartbeat(
-        seeder._maybe_seed(make_listing(), b"t", [ctx], seed_ratio=1)
+        seeder._maybe_seed(make_listing(), b"t", [ctx])
     )
     assert result is False
     assert len(beats) >= 5
@@ -1229,7 +1229,7 @@ async def test_maybe_seed_heavy_work_uses_manager_io_executor(tmp_path):
         [("model.bin", len(payload), 0)], manager.torrents_dir("1" * 40), "model.bin",
     )
     try:
-        seeded = await seeder._maybe_seed(make_listing(), b"t", [ctx], seed_ratio=1)
+        seeded = await seeder._maybe_seed(make_listing(), b"t", [ctx])
     finally:
         executor.shutdown(wait=True)
     assert seeded is True
@@ -1478,12 +1478,12 @@ async def test_status_entries_track_materializing(tmp_path):
     listing = make_listing()
     seen = {}
 
-    async def fake_add(infohash, tb, l):
+    async def fake_add(infohash, tb):
         seen["entries"] = seeder.status_entries()
         return 0
 
     manager.add_seed_torrent = fake_add
-    seeded = await seeder._maybe_seed(listing, b"t", [ctx], seed_ratio=1)
+    seeded = await seeder._maybe_seed(listing, b"t", [ctx])
     assert seeded is True
     assert seen["entries"] == [
         {"infohash": "1" * 40, "state": "materializing_seed", "files": ["model.bin"], "origin": "hf"}
@@ -1510,7 +1510,7 @@ async def test_status_entries_cleared_on_refusal(tmp_path):
         "model.bin",
     )
     listing = make_listing(files=[TorrentFile(path="model.bin", size=len(payload), sha256=None)])
-    seeded = await seeder._maybe_seed(listing, b"t", [ctx], seed_ratio=1)
+    seeded = await seeder._maybe_seed(listing, b"t", [ctx])
     assert seeded is False
     assert seeder.status_entries() == []
 

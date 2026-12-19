@@ -167,7 +167,7 @@ def _mutator(manager, stop, errors):
             # Seed-handle churn on dedicated infohashes (no fetch job, so
             # the drain rule passes and handles are really added/removed).
             seed_ih = f"{1000 + (i % POOL):040x}"
-            manager._start_seed(session, lt, seed_ih, b"t", None)
+            manager._start_seed(session, lt, seed_ih, b"t")
             manager._remove_seed_handle(session, lt, seed_ih, False)
         manager._teardown_session(session, lt)
     except Exception as e:  # pragma: no cover - failure path

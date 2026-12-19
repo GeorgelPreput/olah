@@ -525,7 +525,7 @@ def test_failed_child_retires_empty_job(tmp_path):
     manager._interest[child.ctx.dedup_key()] = 1
     session = _RemoveSession()
 
-    manager._fail_child(session, job, child, "torrent error")
+    manager._fail_child(session, job, child)
 
     assert session.removed == [handle]  # handle removed, none left stale
     assert job.handle is None
@@ -893,7 +893,7 @@ def test_start_seed_populates_status_snapshot(tmp_path):
         def add_torrent(self, atp):
             return handle
 
-    manager._start_seed(_Session(), _FakeAddLt(), ih, b"t", None)
+    manager._start_seed(_Session(), _FakeAddLt(), ih, b"t")
     entry = [j for j in manager.status()["jobs"] if j["infohash"] == ih][0]
     assert entry["state"] == "seeding"
     assert entry["files"] == ["model.bin"]  # pad file excluded
@@ -913,7 +913,7 @@ def test_seed_tick_updates_ratio_snapshot(tmp_path):
         def add_torrent(self, atp):
             return handle
 
-    manager._start_seed(_Session(), _FakeAddLt(), ih, b"t", None)
+    manager._start_seed(_Session(), _FakeAddLt(), ih, b"t")
     handle.upload = 1100  # 200 non-pad bytes uploaded since add
     manager._seed_tick(None, None)
     entry = [j for j in manager.status()["jobs"] if j["infohash"] == ih][0]
@@ -934,7 +934,7 @@ def test_seed_tick_stops_at_target_and_drops_snapshot(tmp_path):
         def add_torrent(self, atp):
             return handle
 
-    manager._start_seed(_Session(), _FakeAddLt(), ih, b"t", None)
+    manager._start_seed(_Session(), _FakeAddLt(), ih, b"t")
     handle.upload = 3300  # (3300-700)/200 = 13 >= seed_ratio 2
     manager._loop = asyncio.new_event_loop()
     try:
@@ -968,7 +968,7 @@ def test_seed_cleanup_drops_stale_verified_entries(tmp_path):
         def remove_torrent(self, handle):
             pass
 
-    manager._start_seed(_Session(), _FakeAddLt(), ih, b"t", None)
+    manager._start_seed(_Session(), _FakeAddLt(), ih, b"t")
 
     # cleanup=False: entry, manifest and data survive for resume/serving.
     assert manager._remove_seed_handle(_Session(), _FakeAddLt(), ih, cleanup=False)
@@ -977,7 +977,7 @@ def test_seed_cleanup_drops_stale_verified_entries(tmp_path):
     assert os.path.exists(manager.torrents_dir(ih))
 
     # cleanup=True: verified entries for this infohash are popped.
-    manager._start_seed(_Session(), _FakeAddLt(), ih, b"t", None)
+    manager._start_seed(_Session(), _FakeAddLt(), ih, b"t")
     assert manager._remove_seed_handle(_Session(), _FakeAddLt(), ih, cleanup=True)
     assert ctx.dedup_key() not in manager._verified
     assert manager.get_verified(ctx) is None
@@ -1927,7 +1927,7 @@ def test_add_seed_torrent_no_hang_when_engine_dead(tmp_path):
     async def run():
         manager._loop = asyncio.get_running_loop()
         baseline = await asyncio.wait_for(
-            manager.add_seed_torrent("a" * 40, b"x", make_listing()), 2
+            manager.add_seed_torrent("a" * 40, b"x"), 2
         )
         assert baseline is None
         removed = await asyncio.wait_for(

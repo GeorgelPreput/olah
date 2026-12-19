@@ -187,7 +187,7 @@ class Seeder:
 
         grouped = await self._collect_candidates()
         if grouped:
-            await self._seed_candidates(grouped, seed_ratio)
+            await self._seed_candidates(grouped)
 
         # P1-C: swarm-origin candidates — verified manifests under the BT dir
         # (bt_data_path/verified/<infohash_v1>/). Seeded from the BT data dir
@@ -195,10 +195,7 @@ class Seeder:
         swarm_grouped, swarm_infohashes = await self._collect_swarm_candidates()
         if swarm_grouped:
             await self._seed_candidates(
-                swarm_grouped,
-                seed_ratio,
-                origin="swarm",
-                prefer_infohashes=swarm_infohashes,
+                swarm_grouped, origin="swarm", prefer_infohashes=swarm_infohashes
             )
 
     async def _run_io(self, fn, *args):
@@ -419,7 +416,7 @@ class Seeder:
         entries, save_path, _root = ti_paths
         if not await self._run_io(self._files_intact, entries, save_path):
             return "stale"
-        baseline = await engine.add_seed_torrent(infohash, torrent_bytes, listing)
+        baseline = await engine.add_seed_torrent(infohash, torrent_bytes)
         if baseline is None:
             return "keep"
         # The engine's post-add value is the correct monitoring baseline: with
@@ -446,7 +443,6 @@ class Seeder:
     async def _seed_candidates(
         self,
         grouped: Dict[Tuple[str, str, str], List[BtFileContext]],
-        seed_ratio: int,
         origin: Optional[str] = None,
         prefer_infohashes: Optional[Dict[Tuple[str, str, str], set]] = None,
     ) -> None:
@@ -492,7 +488,7 @@ class Seeder:
                         continue
                     if torrent_bytes is None:
                         continue
-                    if await self._maybe_seed(listing, torrent_bytes, ctxs, seed_ratio, origin=origin):
+                    if await self._maybe_seed(listing, torrent_bytes, ctxs, origin=origin):
                         break
 
     async def _maybe_seed(
@@ -500,7 +496,6 @@ class Seeder:
         listing: TorrentListing,
         torrent_bytes: bytes,
         ctxs: List[BtFileContext],
-        seed_ratio: int,
         origin: Optional[str] = None,
     ) -> bool:
         """Complete-torrent-only: every non-pad file present+complete+sha-verified.
@@ -622,7 +617,7 @@ class Seeder:
         # All files verified/materialized: separate seed handle, seed_mode flag
         # set by the engine only now (all fetch children drained/removed is
         # enforced by the engine command handler).
-        baseline = await engine.add_seed_torrent(infohash_v1, torrent_bytes, listing)
+        baseline = await engine.add_seed_torrent(infohash_v1, torrent_bytes)
         if baseline is None:
             # Already seeding / fetch work pending / engine down: the data may
             # be shared with live state, so preserve it (P1-2).
@@ -655,15 +650,7 @@ class Seeder:
             import libtorrent as lt
 
             ti = lt.torrent_info(bytes(torrent_bytes))
-            fs = ti.files()
-            entries = []
-            for i in range(fs.num_files()):
-                flags = 0
-                try:
-                    flags = int(fs.file_flags(i))
-                except Exception:
-                    flags = int(getattr(fs.file_flags(i), "value", 0))
-                entries.append((fs.file_path(i), fs.file_size(i), flags))
+            entries = bt_verify.file_entries(ti.files())
             root_name = str(ti.name())
             # libtorrent 2.x: info_hash() is v2-derived on hybrid torrents;
             # seed dirs are keyed by the v1 infohash, which is info_hashes().v1.
@@ -724,7 +711,7 @@ class Seeder:
                 else:
                     cache = OlahCache(cache_dir, file_size=size)
                     try:
-                        for chunk in _iter_stream_sync(cache, size):
+                        for chunk in _iter_stream_sync(cache):
                             sha.update(chunk)
                             out.write(chunk)
                     finally:
@@ -938,7 +925,7 @@ def _cache_sha256_from_meta(cache_dir: str) -> str:
     return _trusted_sha256(etag)
 
 
-def _iter_stream_sync(cache: OlahCache, size: int, chunk: int = 1024 * 1024):
+def _iter_stream_sync(cache: OlahCache):
     """Synchronously iterate verified cache bytes (final-block padding trimmed).
 
     Uses OlahCache's synchronous per-block read (chunk CRCs verified) so this
