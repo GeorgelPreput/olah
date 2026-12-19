@@ -8,7 +8,7 @@
 """Data model for the optional BitTorrent subsystem."""
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import List, Optional
 
 
 @dataclass(frozen=True)
@@ -36,7 +36,6 @@ class TorrentListing:
     torrent_url: Optional[str] = None
     trackers: List[str] = field(default_factory=list)
     files: List[TorrentFile] = field(default_factory=list)
-    served_spec: Optional[str] = None
     subset: Optional[str] = None
 
 

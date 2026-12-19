@@ -5,7 +5,7 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT.
 
-"""Deterministic multithreaded regression tests for P1-8b.
+"""Deterministic multithreaded regression tests.
 
 The engine/session thread mutates ``_torrent_jobs``/``_interest``/job fields
 and the seed-handle dicts; request threads read/iterate the same state under
@@ -20,19 +20,13 @@ import sys
 import threading
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from olah.bt.engine import BtManager  # noqa: E402
-from olah.bt.models import BtFileContext, TorrentFile, TorrentListing  # noqa: E402
-from olah.configs import OlahConfig  # noqa: E402
-
-COMMIT = "a" * 40
-SHA = "f" * 64
+from bt_fakes import FakeLt, FakeSession, make_ctx, make_listing, make_manager  # noqa: E402
 
 # Bounded so a regression can never hang the suite.
 POOL = 40          # concurrent jobs, so readers iterate a large dict
@@ -43,94 +37,10 @@ READER_DEADLINE = 6.0
 JOIN_TIMEOUT = 8.0
 
 
-def make_ctx(path="model.safetensors", sha=SHA):
-    return BtFileContext(
-        repo_type="models", org="org", repo="repo", commit=COMMIT,
-        file_path=path, file_size=100, expected_sha256=sha,
-    )
-
-
-def make_listing(infohash="1" * 40):
-    return TorrentListing(
-        source="pirateface", repo_type="models", repo_id="org/repo", revision=COMMIT,
-        infohash_v1=infohash,
-        magnet="magnet:?xt=urn:btih:" + infohash,
-        torrent_url="https://pirateface.co/api/torrents/" + infohash + ".torrent",
-        files=[TorrentFile(path="model.safetensors", size=100, sha256=SHA)],
-    )
-
-
-def make_manager(tmp_path):
-    config = OlahConfig()
-    config.repos_path = str(tmp_path / "repos")
-    config.bt_data_path = str(tmp_path / "bt-data")
-    config.bt_worker_grace = 0
-    return BtManager(config)
-
-
-class FakeFiles:
-    def num_files(self):
-        return 1
-
-    def file_flags(self, i):
-        return 0  # non-pad
-
-    def file_size(self, i):
-        return 100
-
-
-class FakeHandle:
-    def torrent_file(self):
-        return SimpleNamespace(files=FakeFiles)
-
-    def file_priority(self, index, priority):
-        pass
-
-    def resume(self):
-        pass
-
-    def status(self):
-        return SimpleNamespace(total_payload_download=0, all_time_upload=0)
-
-
-class FakeSession:
-    def add_torrent(self, atp):
-        return FakeHandle()
-
-    def remove_torrent(self, handle):
-        pass
-
-    def pause(self):
-        pass
-
-    def abort(self):
-        pass
-
-
-class FakeAtp:
-    def __init__(self):
-        self.ti = None
-        self.save_path = None
-        self.flags = 0
-
-
-class FakeLT:
-    class torrent_flags:
-        paused = 1
-        auto_managed = 2
-        seed_mode = 4
-
-    def add_torrent_params(self):
-        return FakeAtp()
-
-    def torrent_info(self, torrent_bytes):
-        return SimpleNamespace(files=FakeFiles)
-
-
 def _mutator(manager, stop, errors):
     """Stands in for the engine/session thread: drives the real mutating
     methods (registry insert/pop, children, interest, seed dicts, teardown)."""
-    session, lt = FakeSession(), FakeLT()
+    session, lt = FakeSession(), FakeLt(num_files=1)
     try:
         # Pool dirs must exist before _start_seed (it gates on isdir).
         for p in range(POOL):
@@ -159,7 +69,7 @@ def _mutator(manager, stop, errors):
             infohash = f"{i % POOL:040x}"
             job = manager._torrent_jobs.get(infohash)
             if job is not None:
-                manager._retire_job(session, lt, job)
+                manager._retire_job(job)
             manager._start_child(
                 session, lt, infohash, make_listing(infohash), b"t",
                 make_ctx(path=f"churn{i}.bin"), 0, f"root/churn{i}.bin", 1,
@@ -167,9 +77,9 @@ def _mutator(manager, stop, errors):
             # Seed-handle churn on dedicated infohashes (no fetch job, so
             # the drain rule passes and handles are really added/removed).
             seed_ih = f"{1000 + (i % POOL):040x}"
-            manager._start_seed(session, lt, seed_ih, b"t", None)
-            manager._remove_seed_handle(session, lt, seed_ih, False)
-        manager._teardown_session(session, lt)
+            manager._start_seed(session, lt, seed_ih, b"t")
+            manager._remove_seed_handle(session, seed_ih, False)
+        manager._teardown_session(session)
     except Exception as e:  # pragma: no cover - failure path
         errors.append(("mutator", e))
     finally:
@@ -206,7 +116,7 @@ def _reader(manager, stop, errors):
 def test_shared_state_reads_survive_concurrent_engine_mutation(tmp_path):
     """Engine-thread mutations must never race the locked readers.
 
-    Before the P1-8b fix this raised "dictionary changed size during
+    Before the fix this raised "dictionary changed size during
     iteration" in status() while the engine thread added/removed jobs.
     """
     manager = make_manager(tmp_path)

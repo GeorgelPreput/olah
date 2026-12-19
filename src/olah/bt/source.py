@@ -40,15 +40,13 @@ class BtRequestSource:
         try:
             self.manager.trigger_acquisition(self.ctx)
         except Exception:
-            if logger is not None:
-                logger.exception("BT acquisition trigger failed")
+            logger.exception("BT acquisition trigger failed")
 
     def notify_cache_complete(self) -> None:
         try:
             self.manager.notify_cache_complete(self.ctx)
         except Exception:
-            if logger is not None:
-                logger.exception("BT cache-complete notify failed")
+            logger.exception("BT cache-complete notify failed")
 
     async def read_verified_block(
         self, block_index: int, block_start: int, block_end: int
@@ -63,8 +61,7 @@ class BtRequestSource:
                 self.ctx, block_index, block_start, block_end
             )
         except Exception:
-            if logger is not None:
-                logger.exception("BT verified block read failed")
+            logger.exception("BT verified block read failed")
             return None
 
 

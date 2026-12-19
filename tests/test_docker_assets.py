@@ -5,12 +5,11 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT.
 
-"""Docker wiring tests for the optional BT subsystem (P0-2).
+"""Docker wiring tests for the optional BT subsystem.
 
 Deterministic: file/ TOML checks only, no Docker daemon or libtorrent needed.
 """
 
-import sys
 from pathlib import Path
 
 import toml

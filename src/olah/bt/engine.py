@@ -13,7 +13,7 @@ Hashing / block reads / materialization never happen on the session thread --
 they run on a bounded I/O executor and report back with generation tokens so
 stale results are discarded.
 
-Handle ownership invariants (plan section 7):
+Handle ownership invariants:
 * ONE fetch handle per ``infohash_v1`` at a time; file children run FIFO,
   one active per torrent.
 * A fetch handle is paused, flushed, resume-saved, then REMOVED (files kept)
@@ -21,7 +21,7 @@ Handle ownership invariants (plan section 7):
   handle for the infohash exists.
 * Re-adding for the next child restores resume data with ALL priorities zero
   and only the active file enabled, paused + non-auto-managed.
-* Seed handles (PR2) exist only after every fetch child is drained AND every
+* Seed handles exist only after every fetch child is drained AND every
   non-pad file is verified.
 """
 
@@ -58,7 +58,7 @@ class TorrentJobState:
     FAILED = "failed"
 
 
-# API-facing job state names (plan §4). FLUSHING/SAVING_RESUME/REMOVING are
+# API-facing job state names. FLUSHING/SAVING_RESUME/REMOVING are
 # sub-second post-verification finalization steps, reported as "verifying".
 _API_JOB_STATES = {
     TorrentJobState.ADDING: "fetching",
@@ -86,7 +86,6 @@ class FetchChild:
         self.torrent_rel_path: Optional[str] = None
         self.resume_bytes: Optional[bytes] = None
         self.manifest: Optional[Dict[str, Any]] = None
-        self.waiters: List[asyncio.Future] = []
 
 
 class TorrentJob:
@@ -107,8 +106,6 @@ class TorrentJob:
         # the child leaves the active slot.
         self.active_since: Optional[float] = None
         self.active_progress: Optional[int] = None
-        # Seed handle separation (PR2 uses this gate).
-        self.seed_blocked_reason: Optional[str] = None
 
 
 def _session_settings(listen: str, user_agent: str, enable_dht: bool) -> dict:
@@ -142,7 +139,6 @@ class BtManager:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._cmd_queue: "queue.Queue" = queue.Queue()
         self._thread: Optional[threading.Thread] = None
-        self._shutdown_event = threading.Event()
         self._started = False
         self._generation = 0
 
@@ -192,7 +188,7 @@ class BtManager:
         # any fetch/verify work is repeated for the same exact tuple.
         self._exact_negative = NegativeCache()
 
-        # Seeder hook (PR2). PR1 leaves this None.
+        # Seeder hook; None until seeding starts.
         self.seeder = None
         # Seed handles (engine thread only): infohash -> handle; totals for
         # ratio math (verified non-pad torrent bytes); baselines persisted by
@@ -251,16 +247,15 @@ class BtManager:
         Never raises for 'expected' unavailability (missing libtorrent, owner
         lock held, multi-worker): those set available=False with a reason.
         Config errors (nesting, invalid env) DO raise -- the operator must fix
-        the config. Default-off (P1-8c): no bt-data dirs, providers, worker
+        the config. Default-off: no bt-data dirs, providers, worker
         registry, heartbeat, owner lock, session/listen port/DHT, seeder, and
         no grace sleep; enabling later runs the same path lazily.
         """
         # Env validation first: a typo in USE_BT or BT_SEED_RATIO must fail
         # startup before any directory, worker file, lock or thread exists
-        # (PR2: the seed ratio is validated strictly).
         from olah.bt.settings import parse_use_bt_env, validate_startup_env
 
-        validate_startup_env(strict_seed_ratio=True)  # PR2: seed ratio enforced
+        validate_startup_env(strict_seed_ratio=True)  # seed ratio enforced
         self.validate_paths(self._config)
         if self._started:
             return
@@ -282,14 +277,10 @@ class BtManager:
 
     async def _initialize_engine(self) -> None:
         """Full BT init: dirs, providers, worker registry, grace, owner lock,
-        session thread, seeder. Shared by startup and lazy enable (P1-8c)."""
+        session thread, seeder. Shared by startup and lazy enable.
+        The libtorrent/OLAH_BT_DISABLED gates live in start(); a reason of
+        "disabled" implies both already passed there."""
         self._loop = asyncio.get_running_loop()
-        if not libtorrent_available():
-            self._set_unavailable("libtorrent_missing")
-            return
-        if os.environ.get("OLAH_BT_DISABLED") == "1":
-            self._set_unavailable("multi_worker")
-            return
         os.makedirs(self._bt_data_path, exist_ok=True)
         for sub in ("torrents", "verified", "catalog", "resume", "workers"):
             os.makedirs(os.path.join(self._bt_data_path, sub), exist_ok=True)
@@ -337,7 +328,7 @@ class BtManager:
 
         self._http = httpx.AsyncClient(timeout=30)
 
-        # Seeding scanner (PR2): created here so PR1-only installs never see it.
+        # Seeding scanner: exists only after full engine init.
         try:
             from olah.bt.seeder import Seeder
 
@@ -423,9 +414,17 @@ class BtManager:
             if not future.done():
                 future.set_result(None)
 
-    async def effective_settings(self) -> Tuple[bool, int, Dict[str, bool]]:
-        """(use_bt, seed_ratio, env_overrides); ValueError propagates to caller."""
-        return self.settings.effective()
+    async def _submit(self, kind: str, generation: int, *payload: Any) -> Any:
+        """Enqueue (kind, generation, *payload, future) on the command queue
+        and await the future; returns None at once when no engine thread is
+        alive to consume the command."""
+        future: asyncio.Future = self._loop.create_future()
+        if not self._register_future(future):
+            # Engine disabled/dead: nothing would consume the command and the
+            # awaiting caller would hang forever.
+            return None
+        self._cmd_queue.put((kind, generation, *payload, future))
+        return await future
 
     # ---------------------------------------------------- worker registry
 
@@ -524,9 +523,8 @@ class BtManager:
         for its infohash exists; stat must still match."""
         with self._state_lock:
             info = self._verified.get(ctx.dedup_key())
-        if info is None:
-            return None
-        with self._state_lock:
+            if info is None:
+                return None
             job = self._torrent_jobs.get(info["infohash_v1"])
             if job is not None and job.handle is not None:
                 return None  # suspended: fetch handle active
@@ -552,7 +550,7 @@ class BtManager:
     async def _acquire(self, ctx: BtFileContext) -> None:
         generation = self._generation
         try:
-            use_bt, _seed_ratio, _ = await self.effective_settings()
+            use_bt, _seed_ratio, _ = self.settings.effective()
         except ValueError as e:
             logger.warning(f"BT settings invalid: {e}")
             return
@@ -572,12 +570,8 @@ class BtManager:
         await self._enqueue_fetch(ctx, generation)
 
     def _eligible_size(self, file_size: int) -> bool:
-        if file_size < 0:
-            return False
         max_size = self._config.bt_max_size
-        if max_size is not None and file_size > max_size:
-            return False
-        return True
+        return file_size >= 0 and (max_size is None or file_size <= max_size)
 
     async def _enqueue_fetch(self, ctx: BtFileContext, generation: int) -> None:
         assert self._loop is not None and self._http is not None
@@ -628,16 +622,7 @@ class BtManager:
         if prepared is None:
             return
         infohash_v1, file_index, target_full_rel = prepared
-        future: asyncio.Future = self._loop.create_future()
-        if not self._register_future(future):
-            # Engine disabled/dead: nothing would consume the command and the
-            # awaiting handler would hang forever.
-            return
-        self._cmd_queue.put(("enqueue", generation, infohash_v1, listing, torrent_bytes, ctx, file_index, target_full_rel, future))
-        try:
-            await future
-        except asyncio.CancelledError:
-            raise
+        await self._submit("enqueue", generation, infohash_v1, listing, torrent_bytes, ctx, file_index, target_full_rel)
 
     async def _negative_cache_exact(self, listing: TorrentListing, ctx: BtFileContext) -> None:
         # Exact (provider, infohash, file identity) tuple; long/permanent.
@@ -665,14 +650,7 @@ class BtManager:
         if listing.infohash_v1 and sha.lower() != listing.infohash_v1.lower():
             raise ValueError(f"infohash mismatch: listing {listing.infohash_v1} vs torrent {sha}")
         fs = ti.files()
-        entries = []
-        for i in range(fs.num_files()):
-            flags = 0
-            try:
-                flags = int(fs.file_flags(i))
-            except Exception:
-                flags = int(getattr(fs.file_flags(i), "value", 0))
-            entries.append((fs.file_path(i), fs.file_size(i), flags))
+        entries = bt_verify.file_entries(fs)
         save_path = self.torrents_dir(sha.lower())
         validated = bt_verify.validate_torrent_entries(entries, save_path)
         target_index = -1
@@ -770,7 +748,7 @@ class BtManager:
     def infohash_has_live_state(self, infohash: str) -> bool:
         """True when fetch/seed/verified state exists for the infohash.
 
-        Seeder cleanup guard (P1-2): torrent data shared with an active fetch
+        Seeder cleanup guard: torrent data shared with an active fetch
         job, a queued/active child, a seed handle, or a verified manifest must
         never be torn down. Engine-thread dicts are read under _state_lock,
         same as status()/get_verified().
@@ -787,7 +765,7 @@ class BtManager:
 
     def status(self) -> Dict[str, Any]:
         # Pure in-memory snapshot: job states are normalized to the API-facing
-        # names (plan §4), seed snapshots are maintained by the session thread,
+        # names, seed snapshots are maintained by the session thread,
         # and bt_data_bytes is the session-thread-cached size, so a status read
         # never walks the filesystem (never blocks the loop).
         with self._state_lock:
@@ -813,7 +791,7 @@ class BtManager:
                 "bt_data_bytes": self._bt_data_bytes,
                 "jobs": jobs,
             }
-        # Seeder visibility (P2-1): materializing entries and seed origins.
+        # Seeder visibility: materializing entries and seed origins.
         # The seeder's dicts are event-loop-owned; read-only snapshot here.
         if self.seeder is not None:
             for entry in self.seeder.status_entries():
@@ -876,7 +854,7 @@ class BtManager:
     async def _disable_engine(self) -> None:
         """Toggle-off: stop the session thread cleanly, report disabled.
 
-        Policy (plan): abort queued/active jobs, remove handles, stop seed
+        Policy: abort queued/active jobs, remove handles, stop seed
         handles. Worker registration and the owner lock are KEPT so enable
         does not race a fresh worker/lock acquisition; a stale-generation
         bump discards in-flight verification results. All pending command
@@ -886,21 +864,15 @@ class BtManager:
         thread = self._thread
         if thread is not None:
             if thread.is_alive():
-                future: asyncio.Future = self._loop.create_future()
-                self._register_future(future)
-                self._cmd_queue.put(("disable", self._generation, future))
-                try:
-                    await future
-                except asyncio.CancelledError:
-                    raise
+                await self._submit("disable", self._generation)
             thread.join(timeout=15)
             self._thread = None
         self._set_unavailable("disabled")
         self._resolve_pending_futures()
 
     async def _enable_engine(self) -> None:
-        """Toggle-on: recreate the session thread after a disable (P0-5), or
-        lazily run the full init path when startup stayed idle (P1-8c)."""
+        """Toggle-on: recreate the session thread after a disable, or
+        lazily run the full init path when startup stayed idle."""
         if self._engine_alive():
             return
         # multi_worker / owner_lock / libtorrent_missing / shutdown are not
@@ -940,7 +912,6 @@ class BtManager:
                     break
                 try:
                     if not self._handle_command(session, lt, cmd):
-                        session = None
                         return
                 except Exception:
                     logger.exception("BT engine command failed")
@@ -949,7 +920,7 @@ class BtManager:
             if alert is not None:
                 for a in session.pop_alerts():
                     self._handle_alert(session, lt, a)
-            self._fetch_timeout_tick(session, lt)
+            self._fetch_timeout_tick(session)
             self._wake_deferred_children()
             now = time.monotonic()
             if now - last_size_check > 5.0:
@@ -958,14 +929,14 @@ class BtManager:
             if now - self._last_seed_tick > 5.0:
                 self._last_seed_tick = now
                 try:
-                    self._seed_tick(session, lt)
+                    self._seed_tick(session)
                 except Exception:
                     logger.exception("BT seed tick failed")
             if now - last_multi_check > 5.0:
                 last_multi_check = now
                 if not self._only_fresh_worker():
                     logger.warning("BT: another worker appeared; stopping BT in this process.")
-                    self._teardown_session(session, lt)
+                    self._teardown_session(session)
                     self._loop.call_soon_threadsafe(self._set_unavailable, "multi_worker")
                     return
 
@@ -973,10 +944,10 @@ class BtManager:
         """Returns False when the thread should exit."""
         kind = cmd[0]
         if kind == "shutdown":
-            self._teardown_session(session, lt)
+            self._teardown_session(session)
             return False
         if kind == "disable":
-            self._teardown_session(session, lt)
+            self._teardown_session(session)
             self._resolve_future(cmd[2], None)
             return False
         if kind == "enqueue":
@@ -993,7 +964,7 @@ class BtManager:
             return True
         if kind == "cache_complete":
             _, generation, dedup_key = cmd
-            self._cancel_child_by_key(session, lt, dedup_key, generation)
+            self._cancel_child_by_key(session, dedup_key, generation)
             return True
         if kind == "activate_next":
             with self._state_lock:
@@ -1003,14 +974,14 @@ class BtManager:
             if job is not None and idle and queued:
                 self._activate_next_child(session, lt, job)
             elif job is not None and idle and not queued:
-                self._retire_job(session, lt, job)
+                self._retire_job(job)
             return True
         if kind == "sha_mismatch":
             _, infohash, child, message = cmd
             with self._state_lock:
                 job = self._torrent_jobs.get(infohash)
             if job is not None:
-                self._handle_sha_mismatch(session, lt, job, child, message)
+                self._handle_sha_mismatch(job, child, message)
             return True
         if kind == "child_done":
             _, infohash, child = cmd
@@ -1030,15 +1001,15 @@ class BtManager:
                 logger.warning(f"BT child failed (transient) {child.ctx.file_path}: {message}")
                 self._finish_child(job, child, ok=False)
                 if not job.children and job.active is None:
-                    self._retire_job(session, lt, job)
+                    self._retire_job(job)
             return True
         if kind == "add_seed":
-            _, generation, infohash, torrent_bytes, listing, future = cmd
+            _, generation, infohash, torrent_bytes, future = cmd
             if generation != self._generation:
                 self._resolve_future(future, None)
                 return True
             try:
-                baseline = self._start_seed(session, lt, infohash, torrent_bytes, listing)
+                baseline = self._start_seed(session, lt, infohash, torrent_bytes)
                 self._resolve_future(future, baseline)
             except Exception as e:
                 logger.exception("BT failed to start seed handle")
@@ -1046,7 +1017,7 @@ class BtManager:
             return True
         if kind == "remove_seed":
             _, generation, infohash, cleanup, future = cmd
-            removed = self._remove_seed_handle(session, lt, infohash, cleanup)
+            removed = self._remove_seed_handle(session, infohash, cleanup)
             self._resolve_future(future, removed)
             return True
         return True
@@ -1056,7 +1027,7 @@ class BtManager:
     # after every fetch child for the infohash is drained and its fetch handle
     # definitively removed, and every non-pad file is verified on disk.
 
-    def _start_seed(self, session, lt, infohash: str, torrent_bytes: bytes, listing) -> Optional[int]:
+    def _start_seed(self, session, lt, infohash: str, torrent_bytes: bytes) -> Optional[int]:
         with self._state_lock:
             if infohash in self._seed_handles:
                 return None  # already seeding
@@ -1095,15 +1066,10 @@ class BtManager:
         files: List[str] = []
         try:
             fs = handle.torrent_file().files()
-            for i in range(fs.num_files()):
-                flags = 0
-                try:
-                    flags = int(fs.file_flags(i))
-                except Exception:
-                    flags = int(getattr(fs.file_flags(i), "value", 0))
-                if not bt_verify.is_pad_entry(fs.file_path(i), flags):
-                    total += fs.file_size(i)
-                    files.append(fs.file_path(i))
+            for rel_path, size, flags in bt_verify.file_entries(fs):
+                if not bt_verify.is_pad_entry(rel_path, flags):
+                    total += size
+                    files.append(rel_path)
         except Exception:
             total = 0
             files = []
@@ -1130,7 +1096,7 @@ class BtManager:
             }
         return baseline
 
-    def _remove_seed_handle(self, session, lt, infohash: str, cleanup: bool) -> bool:
+    def _remove_seed_handle(self, session, infohash: str, cleanup: bool) -> bool:
         with self._state_lock:
             handle = self._seed_handles.pop(infohash, None)
             if handle is None:
@@ -1171,7 +1137,7 @@ class BtManager:
         Runs each session-loop pass (~1s). Children still behind a live seed
         handle stay deferred; once the handle is removed the sweep re-checks
         every pass, so a missed/racing removal alert cannot leave a job
-        queued forever (P1-5).
+        queued forever.
         """
         with self._state_lock:
             due = [
@@ -1184,7 +1150,7 @@ class BtManager:
         for infohash in due:
             self._cmd_queue.put(("activate_next", infohash))
 
-    def _seed_tick(self, session, lt) -> None:
+    def _seed_tick(self, session) -> None:
         """~5s monitor: ratio targets, toggle-off, manual/ratio stops."""
         with self._state_lock:
             pairs = list(self._seed_handles.items())
@@ -1196,7 +1162,7 @@ class BtManager:
             return
         if not use_bt or seed_ratio == 0:
             for infohash, _handle in pairs:
-                if self._remove_seed_handle(session, lt, infohash, cleanup=False):
+                if self._remove_seed_handle(session, infohash, cleanup=False):
                     self._loop.call_soon_threadsafe(self._on_seed_stopped, infohash)
             return
         cleanup = bool(getattr(self._config, "bt_seed_cleanup", True))
@@ -1212,9 +1178,8 @@ class BtManager:
                 downloaded = int(getattr(st, "all_time_download", 0))
             except Exception:
                 continue
+            ratio = (uploaded - baseline) / total
             with self._state_lock:
-                baseline = self._seed_baselines.get(infohash, 0)
-                ratio = (uploaded - baseline) / total
                 entry = self._seed_status.get(infohash)
                 if entry is not None:
                     entry["uploaded_bytes"] = uploaded - baseline
@@ -1222,7 +1187,7 @@ class BtManager:
                     entry["ratio"] = ratio
             if seed_ratio != -1 and ratio >= seed_ratio:
                 logger.info(f"BT seeding: {infohash} reached ratio {ratio:.2f}; stopping")
-                if self._remove_seed_handle(session, lt, infohash, cleanup):
+                if self._remove_seed_handle(session, infohash, cleanup):
                     self._loop.call_soon_threadsafe(self._on_seed_stopped, infohash)
 
     def _on_seed_stopped(self, infohash: str) -> None:
@@ -1232,20 +1197,11 @@ class BtManager:
             except Exception:
                 logger.exception("BT seeder state update failed")
 
-    async def add_seed_torrent(self, infohash: str, torrent_bytes: bytes, listing) -> Optional[int]:
+    async def add_seed_torrent(self, infohash: str, torrent_bytes: bytes) -> Optional[int]:
         """Add a separate seed handle; returns its upload baseline, or None."""
         if self._loop is None:
             return None
-        future: asyncio.Future = self._loop.create_future()
-        if not self._register_future(future):
-            return None  # engine disabled/dead: nothing would consume this
-        self._cmd_queue.put(
-            ("add_seed", self._generation, infohash, torrent_bytes, listing, future)
-        )
-        try:
-            result = await future
-        except asyncio.CancelledError:
-            raise
+        result = await self._submit("add_seed", self._generation, infohash, torrent_bytes)
         if isinstance(result, Exception):
             logger.warning(f"BT seeding add failed: {result}")
             return None
@@ -1254,14 +1210,7 @@ class BtManager:
     async def remove_seed_torrent(self, infohash: str, cleanup: bool) -> bool:
         if self._loop is None:
             return False
-        future: asyncio.Future = self._loop.create_future()
-        if not self._register_future(future):
-            return False  # engine disabled/dead: nothing would consume this
-        self._cmd_queue.put(("remove_seed", self._generation, infohash, cleanup, future))
-        try:
-            return bool(await future)
-        except asyncio.CancelledError:
-            raise
+        return bool(await self._submit("remove_seed", self._generation, infohash, cleanup))
 
     def _resolve_future(self, future: Optional[asyncio.Future], result: Any) -> None:
         if future is None:
@@ -1276,7 +1225,7 @@ class BtManager:
         else:
             loop.call_soon_threadsafe(future.set_result, result)
 
-    def _teardown_session(self, session, lt) -> None:
+    def _teardown_session(self, session) -> None:
         # Snapshot under the lock; remove_torrent runs outside it.
         with self._state_lock:
             handles = [job.handle for job in self._torrent_jobs.values() if job.handle is not None]
@@ -1341,7 +1290,7 @@ class BtManager:
                 self._torrent_jobs.pop(job.infohash_v1, None)
                 return
             # One libtorrent handle per infohash: a live seed handle owns the
-            # slot (P1-5). A queued fetch outranks seeding (P2-5): evict the
+            # slot. A queued fetch outranks seeding: evict the
             # seed handle instead of deferring forever behind an unstoppable
             # ratio=-1 Forever seed. cleanup=False keeps data and resume file;
             # the normal seed scan/rehydration re-adds it when allowed.
@@ -1351,7 +1300,7 @@ class BtManager:
         if stop_seed:
             # Same thread as add_seed/_seed_tick: the pop under the lock is
             # synchronous, so the slot is free before add_torrent below.
-            self._remove_seed_handle(session, lt, job.infohash_v1, cleanup=False)
+            self._remove_seed_handle(session, job.infohash_v1, cleanup=False)
             if self._loop is not None:
                 self._loop.call_soon_threadsafe(self._on_seed_stopped, job.infohash_v1)
         save_path = self.torrents_dir(job.infohash_v1)
@@ -1380,7 +1329,7 @@ class BtManager:
             # torrent error, which releases interest and schedules the next
             # child. Retrievable by a later GET (no negative cache here).
             logger.warning(f"BT fetch add failed for {job.infohash_v1}: {e}")
-            self._fail_child(session, job, child, str(e))
+            self._fail_child(session, job, child)
             return
         # Force ALL priorities zero, enable only the active file, then resume.
         num_files = atp.ti.files().num_files() if atp.ti is not None else 0
@@ -1402,9 +1351,9 @@ class BtManager:
     def _handle_alert(self, session, lt, alert) -> None:
         try:
             if isinstance(alert, lt.torrent_finished_alert):
-                self._on_torrent_finished(session, lt, alert.handle)
+                self._on_torrent_finished(alert.handle)
             elif isinstance(alert, lt.cache_flushed_alert):
-                self._on_cache_flushed(session, lt, alert.handle)
+                self._on_cache_flushed(alert.handle)
             elif isinstance(alert, lt.save_resume_data_alert):
                 self._on_resume_data(session, lt, alert.handle, alert.params)
             elif isinstance(alert, lt.torrent_removed_alert):
@@ -1437,7 +1386,7 @@ class BtManager:
         with self._state_lock:
             return self._torrent_jobs.get(key)
 
-    def _on_torrent_finished(self, session, lt, handle) -> None:
+    def _on_torrent_finished(self, handle) -> None:
         job = self._find_job_by_handle(handle)
         if job is None:
             return
@@ -1456,7 +1405,7 @@ class BtManager:
             job.state = TorrentJobState.FLUSHING
         handle.flush_cache()
 
-    def _on_cache_flushed(self, session, lt, handle) -> None:
+    def _on_cache_flushed(self, handle) -> None:
         job = self._find_job_by_handle(handle)
         if job is None:
             return
@@ -1518,9 +1467,9 @@ class BtManager:
             child = job.active
             job.error = message
         if child is not None:
-            self._fail_child(session, job, child, message)
+            self._fail_child(session, job, child)
 
-    def _fail_child(self, session, job: TorrentJob, child: FetchChild, message: str) -> None:
+    def _fail_child(self, session, job: TorrentJob, child: FetchChild) -> None:
         """Engine-thread failure: drop the handle like cancel, fail the child.
 
         No negative cache: torrent errors (tracker/unreachable peer) are
@@ -1538,7 +1487,7 @@ class BtManager:
             job.state = TorrentJobState.REMOVING
         self._finish_child(job, child, ok=False)
 
-    def _fetch_timeout_tick(self, session, lt) -> None:
+    def _fetch_timeout_tick(self, session) -> None:
         """Fail active fetch children stalled past bt_fetch_timeout seconds.
 
         A dead swarm would otherwise keep the child active forever: sibling
@@ -1581,7 +1530,7 @@ class BtManager:
                     f"BT fetch stalled for {job.infohash_v1}:{child.ctx.file_path}: "
                     f"no download progress for {timeout}s; failing child (transient)"
                 )
-                self._fail_child(session, job, child, f"fetch stalled: no download progress for {timeout}s")
+                self._fail_child(session, job, child)
 
     def _hash_child_file(self, job: TorrentJob, child: FetchChild) -> Dict[str, Any]:
         """Hash the downloaded file from the exact disk path libtorrent wrote.
@@ -1667,7 +1616,7 @@ class BtManager:
             }
         self._cmd_queue.put(("child_done", job.infohash_v1, child))
 
-    def _handle_sha_mismatch(self, session, lt, job: TorrentJob, child: FetchChild, message: str) -> None:
+    def _handle_sha_mismatch(self, job: TorrentJob, child: FetchChild, message: str) -> None:
         """Crypto mismatch: delete offending data, permanent negative cache."""
         logger.warning(f"BT SHA mismatch {child.ctx.file_path}: {message}")
         try:
@@ -1689,7 +1638,7 @@ class BtManager:
         ) if self._loop else None
         self._finish_child(job, child, ok=False)
         # Prune the offending file's now-empty dirs; remove the whole torrent
-        # data dir only when no verified sibling or fetch state remains (P2-3).
+        # data dir only when no verified sibling or fetch state remains.
         self._prune_empty_dirs(job.infohash_v1, child.torrent_rel_path or child.ctx.file_path)
         if not self.infohash_has_live_state(job.infohash_v1):
             try:
@@ -1698,10 +1647,10 @@ class BtManager:
                 shutil.rmtree(self.torrents_dir(job.infohash_v1), ignore_errors=True)
             except Exception:
                 pass
-            self._retire_job(session, lt, job)
+            self._retire_job(job)
 
     def _prune_empty_dirs(self, infohash: str, rel_path: str) -> None:
-        """Remove dirs left empty by a deleted file, deepest first (P2-3)."""
+        """Remove dirs left empty by a deleted file, deepest first."""
         base = os.path.realpath(self.torrents_dir(infohash))
         d = os.path.dirname(os.path.join(base, *rel_path.split("/")))
         while d.startswith(base + os.sep):
@@ -1732,13 +1681,13 @@ class BtManager:
                 wake = False
                 # Last child finished and nothing else owns the job (no live
                 # handle, so no flush/resume/remove is in flight): retire it
-                # here — no activate_next fires for an empty job (P2-2).
+                # here — no activate_next fires for an empty job.
                 if job.handle is None:
                     self._torrent_jobs.pop(job.infohash_v1, None)
         if wake:
             self._cmd_queue.put(("activate_next", job.infohash_v1))
 
-    def _cancel_child_by_key(self, session, lt, dedup_key: str, generation: int) -> None:
+    def _cancel_child_by_key(self, session, dedup_key: str, generation: int) -> None:
         with self._state_lock:
             jobs = list(self._torrent_jobs.values())
         for job in jobs:
@@ -1751,7 +1700,6 @@ class BtManager:
                 )
                 if active_match:
                     handle = job.handle
-                    queued = None
                 else:
                     handle = None
                     queued = None
@@ -1775,7 +1723,7 @@ class BtManager:
                     self._interest.pop(dedup_key, None)
                 return
 
-    def _retire_job(self, session, lt, job: TorrentJob) -> None:
+    def _retire_job(self, job: TorrentJob) -> None:
         with self._state_lock:
             self._torrent_jobs.pop(job.infohash_v1, None)
 

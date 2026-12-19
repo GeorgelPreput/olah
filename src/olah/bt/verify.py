@@ -8,7 +8,7 @@
 """Integrity and path-safety validation for the BT subsystem.
 
 Everything a torrent advertises is untrusted. Before libtorrent ever sees a
-torrent, every non-pad file entry is validated (section 9 of the plan); after
+torrent, every non-pad file entry is validated; after
 download completes, whole-file SHA-256 and per-Olah-block digests are computed
 and persisted in a verified manifest. Serving only ever happens from a
 manifest that still validates against the on-disk file.
@@ -18,7 +18,6 @@ import hashlib
 import json
 import os
 import re
-import threading
 from typing import Any, Dict, List, Optional, Tuple
 
 from olah.utils.logging import build_logger
@@ -63,14 +62,12 @@ def validate_relative_path(rel_path: str) -> str:
         raise PathSafetyError(f"backslash in path: {rel_path!r}")
     if rel_path.startswith("/") or rel_path.startswith("\\"):
         raise PathSafetyError(f"absolute path: {rel_path!r}")
-    # Windows drive / UNC prefix.
+    # Windows drive prefix.
     if len(rel_path) >= 2 and rel_path[1] == ":":
         raise PathSafetyError(f"drive prefix: {rel_path!r}")
-    if rel_path.startswith("//") or rel_path.startswith("\\\\"):
-        raise PathSafetyError(f"UNC path: {rel_path!r}")
     parts = rel_path.split("/")
     for part in parts:
-        if part == "" :
+        if part == "":
             raise PathSafetyError(f"empty segment: {rel_path!r}")
         if part in (".", ".."):
             raise PathSafetyError(f"dot segment {part!r} in path: {rel_path!r}")
@@ -117,6 +114,22 @@ def hf_relative_path(torrent_path: str, root_name: str) -> str:
     if torrent_path.startswith(prefix):
         return torrent_path[len(prefix):]
     return torrent_path
+
+
+def file_entries(fs) -> List[Tuple[str, int, int]]:
+    """File storage -> [(path, size, flags), ...] in libtorrent index order.
+
+    The getattr(.value) fallback must stay: test fakes raise on int(),
+    real libtorrent returns plain ints.
+    """
+    entries = []
+    for i in range(fs.num_files()):
+        try:
+            flags = int(fs.file_flags(i))
+        except Exception:
+            flags = int(getattr(fs.file_flags(i), "value", 0))
+        entries.append((fs.file_path(i), fs.file_size(i), flags))
+    return entries
 
 
 def validate_torrent_entries(entries: List[Tuple[str, int, int]], save_path: str) -> List[str]:
@@ -249,11 +262,6 @@ def compute_file_digests(
     if cur_len > 0:
         block_digests.append(cur_block.hexdigest())
     return whole.hexdigest(), block_digests
-
-
-# A module-level lock serializing manifest (in)validation decisions that
-# combine stat + write; contention is negligible (per-manifest).
-_manifest_io_lock = threading.Lock()
 
 
 def build_manifest(

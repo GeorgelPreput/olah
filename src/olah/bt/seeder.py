@@ -5,12 +5,12 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT.
 
-"""PR2 seeding: scan for complete torrents and seed them back at a ratio.
+"""Seeding: scan for complete torrents and seed them back at a ratio.
 
 Complete-torrent-only rule (v1): a listing qualifies only if EVERY non-pad
 file is present and complete — either in the Olah block cache (HF-origin) or
 as a verified BT copy (swarm-origin). Partial torrents are never seeded.
-Pre-existing files are only trusted when verified (P1-B): a fresh verified
+Pre-existing files are only trusted when verified: a fresh verified
 manifest for the exact infohash/path, or an exact-size + SHA-256 match
 against a trusted digest; otherwise the torrent is skipped and the
 pre-existing data is preserved untouched.
@@ -18,7 +18,7 @@ pre-existing data is preserved untouched.
 Materialization streams the real cache bytes (final-block padding trimmed)
 through SHA-256 into the BT dir, so a seeded torrent always matches the
 listing's published digests; any mismatch deletes the staging file and skips
-the torrent. Verification is mandatory (P1-7): a cache entry is only
+the torrent. Verification is mandatory: a cache entry is only
 seedable when a trusted 64-hex digest exists (the LFS oid from meta.bin,
 HTTP quotes stripped, or the listing's file sha256) and the streamed bytes
 match it; otherwise the torrent is skipped.
@@ -65,7 +65,7 @@ class Seeder:
         self._state: Dict[str, Dict[str, Any]] = {}
         # Infohashes with a live seed handle this run (seeded or rehydrated);
         # state entries without it are stale/unrestored and must not block
-        # scanning (P1-3).
+        # scanning.
         self._active_seeds: set = set()
         # In-progress seed materializations (event loop mutates; guarded so
         # status() can snapshot from any thread): infohash -> {"origin", "files"}.
@@ -180,25 +180,22 @@ class Seeder:
             await self.stop_all_seeds(cleanup=False)
             return
 
-        # P1-3: rehydrate persisted seed handles first, before the cache walk
+        # Rehydrate persisted seed handles first, before the cache walk
         # (whose candidates may no longer exist); only runs when seeding is
         # enabled/available/online.
         await self._rehydrate_state()
 
         grouped = await self._collect_candidates()
         if grouped:
-            await self._seed_candidates(grouped, seed_ratio)
+            await self._seed_candidates(grouped)
 
-        # P1-C: swarm-origin candidates — verified manifests under the BT dir
+        # Swarm-origin candidates — verified manifests under the BT dir
         # (bt_data_path/verified/<infohash_v1>/). Seeded from the BT data dir
         # via the same complete-torrent-only rule; nothing is materialized.
         swarm_grouped, swarm_infohashes = await self._collect_swarm_candidates()
         if swarm_grouped:
             await self._seed_candidates(
-                swarm_grouped,
-                seed_ratio,
-                origin="swarm",
-                prefer_infohashes=swarm_infohashes,
+                swarm_grouped, origin="swarm", prefer_infohashes=swarm_infohashes
             )
 
     async def _run_io(self, fn, *args):
@@ -279,14 +276,14 @@ class Seeder:
     def _collect_swarm_candidates_sync(
         self,
     ) -> Tuple[Dict[Tuple[str, str, str], List[BtFileContext]], Dict[Tuple[str, str, str], set]]:
-        """P1-C: swarm-origin groups from verified manifests under the BT dir.
+        """Swarm-origin groups from verified manifests under the BT dir.
 
         Walks bt_data_path/verified/<infohash_v1>/*.json and groups the
         manifests by their recorded (repo_type, repo_id, commit). Returns the
         grouped contexts plus, per group, the infohash_v1 values the data was
         verified under (used to prefer matching catalog listings). The contexts
         are never materialized from the cache: seeding these candidates goes
-        through the P1-B pre-existing-verified path against the BT data dir.
+        through the pre-existing-verified path against the BT data dir.
         """
         grouped: Dict[Tuple[str, str, str], List[BtFileContext]] = {}
         infohashes: Dict[Tuple[str, str, str], set] = {}
@@ -350,7 +347,7 @@ class Seeder:
     # ------------------------------------------------------- rehydration
 
     async def _rehydrate_state(self) -> None:
-        """P1-3: re-add seed handles for persisted entries after a restart.
+        """Re-add seed handles for persisted entries after a restart.
 
         Each unrestored entry is re-evaluated against disk: when the torrent
         can be re-fetched via its persisted identity and every non-pad file
@@ -419,19 +416,23 @@ class Seeder:
         entries, save_path, _root = ti_paths
         if not await self._run_io(self._files_intact, entries, save_path):
             return "stale"
-        baseline = await engine.add_seed_torrent(infohash, torrent_bytes, listing)
-        if baseline is None:
+        baseline = await engine.add_seed_torrent(infohash, torrent_bytes)
+        if not self._finish_seed_add(infohash, entry, baseline):
             return "keep"
-        # The engine's post-add value is the correct monitoring baseline: with
-        # restored resume data it carries the pre-restart upload count (the
-        # stored one would undercount); without resume data the counter
-        # restarts at 0 and any larger stored baseline would make the ratio
-        # negative forever.
+        logger.info(f"BT seeding: restored seed handle {infohash} ({entry.get('origin')}-origin)")
+        return "seeded"
+
+    def _finish_seed_add(self, infohash: str, entry: Dict[str, Any], baseline) -> bool:
+        """Stamp the fresh baseline, activate the seed, persist state."""
+        if baseline is None:
+            return False
+        # The engine's post-add value is the correct monitoring baseline:
+        # restored resume data carries the pre-restart upload count; without
+        # it the counter restarts at 0 (a stored larger one goes negative).
         self._state[infohash] = dict(entry, upload_at_seed_start=baseline)
         self._active_seeds.add(infohash)
         self._save_state()
-        logger.info(f"BT seeding: restored seed handle {infohash} ({entry.get('origin')}-origin)")
-        return "seeded"
+        return True
 
     def _files_intact(self, entries, save_path: str) -> bool:
         """Every non-pad torrent entry present on disk with the exact size."""
@@ -446,7 +447,6 @@ class Seeder:
     async def _seed_candidates(
         self,
         grouped: Dict[Tuple[str, str, str], List[BtFileContext]],
-        seed_ratio: int,
         origin: Optional[str] = None,
         prefer_infohashes: Optional[Dict[Tuple[str, str, str], set]] = None,
     ) -> None:
@@ -478,7 +478,7 @@ class Seeder:
                 prefer = (prefer_infohashes or {}).get((repo_type, repo_id, commit))
                 if prefer:
                     # Prefer listings whose torrent matches the verified data's
-                    # infohash (P1-C); stable sort keeps provider order otherwise.
+                    # infohash; stable sort keeps provider order otherwise.
                     listings = sorted(listings, key=lambda l: l.infohash_v1 not in prefer)
                 for listing in listings:
                     if self._stopped:
@@ -492,7 +492,7 @@ class Seeder:
                         continue
                     if torrent_bytes is None:
                         continue
-                    if await self._maybe_seed(listing, torrent_bytes, ctxs, seed_ratio, origin=origin):
+                    if await self._maybe_seed(listing, torrent_bytes, ctxs, origin=origin):
                         break
 
     async def _maybe_seed(
@@ -500,7 +500,6 @@ class Seeder:
         listing: TorrentListing,
         torrent_bytes: bytes,
         ctxs: List[BtFileContext],
-        seed_ratio: int,
         origin: Optional[str] = None,
     ) -> bool:
         """Complete-torrent-only: every non-pad file present+complete+sha-verified.
@@ -516,13 +515,13 @@ class Seeder:
         if ti_paths is None:
             return False
         entries, save_path, root_name = ti_paths
-        # Swarm-origin (P1-C): never materialize from the cache; every file
-        # must already be present and verified in the BT dir (P1-B path).
+        # Swarm-origin: never materialize from the cache; every file
+        # must already be present and verified in the BT dir.
         cache_by_path: Dict[str, BtFileContext] = (
             {} if origin == "swarm" else {c.file_path: c for c in ctxs}
         )
         origin_name = origin or ("hf" if cache_by_path else "swarm")
-        # P2-1: expose in-progress materialization to status() via a
+        # Expose in-progress materialization to status() via a
         # thread-safe snapshot; popped whatever the attempt outcome is.
         with self._mat_lock:
             self._materializing[infohash_v1] = {"origin": origin_name, "files": []}
@@ -565,7 +564,7 @@ class Seeder:
             # torrents); the cache is keyed HF-relative.
             ctx = cache_by_path.get(bt_verify.hf_relative_path(rel_path, root_name))
             if ctx is not None:
-                # P1-7: resolve a trusted digest — the cache's LFS oid first
+                # Resolve a trusted digest — the cache's LFS oid first
                 # (HTTP quotes stripped), else the listing's file sha256.
                 # With neither, the file is refused (never seeded unverified).
                 expected = _trusted_sha256(ctx.expected_sha256)
@@ -589,7 +588,7 @@ class Seeder:
                 if not pre_existed:
                     created.append(final_path)
             else:
-                # P1-B: bare existence is not trust — the engine keeps partial
+                # Bare existence is not trust — the engine keeps partial
                 # files on disk after stalled/failed/cancelled fetches, so a
                 # file that merely exists may be a corrupt partial. Require a
                 # fresh verified manifest for this exact path, or an explicit
@@ -622,24 +621,21 @@ class Seeder:
         # All files verified/materialized: separate seed handle, seed_mode flag
         # set by the engine only now (all fetch children drained/removed is
         # enforced by the engine command handler).
-        baseline = await engine.add_seed_torrent(infohash_v1, torrent_bytes, listing)
-        if baseline is None:
-            # Already seeding / fetch work pending / engine down: the data may
-            # be shared with live state, so preserve it (P1-2).
-            await self._cleanup_failed_attempt(save_path, infohash_v1, created)
-            return False
-        self._state[infohash_v1] = {
+        baseline = await engine.add_seed_torrent(infohash_v1, torrent_bytes)
+        state_entry = {
             "origin": origin_name,
-            "upload_at_seed_start": baseline,
-            # Listing identity for post-restart rehydration (P1-3).
+            # Listing identity for post-restart rehydration.
             "source": listing.source,
             "torrent_url": listing.torrent_url,
             "repo_type": listing.repo_type,
             "repo_id": listing.repo_id,
             "revision": listing.revision,
         }
-        self._active_seeds.add(infohash_v1)
-        self._save_state()
+        if not self._finish_seed_add(infohash_v1, state_entry, baseline):
+            # Already seeding / fetch work pending / engine down: the data may
+            # be shared with live state, so preserve it.
+            await self._cleanup_failed_attempt(save_path, infohash_v1, created)
+            return False
         logger.info(f"BT seeding: now seeding {infohash_v1} ({self._state[infohash_v1]['origin']}-origin)")
         return True
 
@@ -655,15 +651,7 @@ class Seeder:
             import libtorrent as lt
 
             ti = lt.torrent_info(bytes(torrent_bytes))
-            fs = ti.files()
-            entries = []
-            for i in range(fs.num_files()):
-                flags = 0
-                try:
-                    flags = int(fs.file_flags(i))
-                except Exception:
-                    flags = int(getattr(fs.file_flags(i), "value", 0))
-                entries.append((fs.file_path(i), fs.file_size(i), flags))
+            entries = bt_verify.file_entries(ti.files())
             root_name = str(ti.name())
             # libtorrent 2.x: info_hash() is v2-derived on hybrid torrents;
             # seed dirs are keyed by the v1 infohash, which is info_hashes().v1.
@@ -684,7 +672,7 @@ class Seeder:
     ) -> bool:
         """Stream real cache bytes (padding trimmed) -> SHA256 -> staging file.
 
-        P1-7: verification is mandatory. `expected_sha` (defaulting to the
+        Verification is mandatory. `expected_sha` (defaulting to the
         ctx digest) must be a trusted 64-hex digest; without one nothing is
         materialized and the torrent is skipped.
         """
@@ -695,7 +683,7 @@ class Seeder:
             logger.warning(f"BT seeding: no trusted SHA-256 for {rel_path}; refusing to materialize")
             return False
         if os.path.exists(final_path) and os.path.getsize(final_path) == size:
-            # A prior run (including the pre-P1-7 seeder) may have written
+            # A prior run may have written
             # unverified bytes here: verify before trusting, and on mismatch
             # re-materialize verified cache bytes over it.
             try:
@@ -724,7 +712,7 @@ class Seeder:
                 else:
                     cache = OlahCache(cache_dir, file_size=size)
                     try:
-                        for chunk in _iter_stream_sync(cache, size):
+                        for chunk in _iter_stream_sync(cache):
                             sha.update(chunk)
                             out.write(chunk)
                     finally:
@@ -751,7 +739,7 @@ class Seeder:
     def _preexisting_verified_sync(
         self, infohash_v1: str, rel_path: str, file_path: str, size: int, listing_sha: str
     ) -> bool:
-        """P1-B: a pre-existing (non-cache) file is trusted only when verified.
+        """A pre-existing (non-cache) file is trusted only when verified.
 
         Either a fresh verified manifest for this exact infohash/path
         (stat-checked), or an explicit exact-size + streaming SHA-256 match
@@ -790,7 +778,7 @@ class Seeder:
     # ------------------------------------------------------- budget/cleanup
 
     async def _cleanup_failed_attempt(self, save_path: str, infohash_v1: str, created: List[str]) -> None:
-        """P1-2: never rmtree the torrent dir; live engine state owns shared data.
+        """Never rmtree the torrent dir; live engine state owns shared data.
 
         When a fetch job/child, seed handle, or verified manifest exists for
         the infohash (the engine may have deferred the seed for exactly that
@@ -906,7 +894,7 @@ def _trusted_sha256(value: str) -> str:
     Cache meta (meta.bin) stores the etag verbatim, and files.py stores the
     LFS oid as a quoted HTTP etag (``"<oid>"``). Strip quotes/whitespace
     before validating; anything that is not 64-char lowercase hex is not a
-    trusted digest (P1-7).
+    trusted digest.
     """
     v = (value or "").strip()
     if len(v) >= 2 and v.startswith('"') and v.endswith('"'):
@@ -938,7 +926,7 @@ def _cache_sha256_from_meta(cache_dir: str) -> str:
     return _trusted_sha256(etag)
 
 
-def _iter_stream_sync(cache: OlahCache, size: int, chunk: int = 1024 * 1024):
+def _iter_stream_sync(cache: OlahCache):
     """Synchronously iterate verified cache bytes (final-block padding trimmed).
 
     Uses OlahCache's synchronous per-block read (chunk CRCs verified) so this

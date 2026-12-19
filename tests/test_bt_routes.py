@@ -12,7 +12,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
-import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -138,7 +137,7 @@ def test_post_seed_ratio_invalid_value_400():
 
 
 def test_post_seed_ratio_applies():
-    """PR2: seed_ratio is validated, applied, and echoed back."""
+    """seed_ratio is validated, applied, and echoed back."""
     manager = FakeManager()
     client = make_app(manager)
     r = client.post("/api/settings/bt", json={"seed_ratio": 5})
