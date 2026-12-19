@@ -8,7 +8,7 @@
 """Integrity and path-safety validation for the BT subsystem.
 
 Everything a torrent advertises is untrusted. Before libtorrent ever sees a
-torrent, every non-pad file entry is validated (section 9 of the plan); after
+torrent, every non-pad file entry is validated; after
 download completes, whole-file SHA-256 and per-Olah-block digests are computed
 and persisted in a verified manifest. Serving only ever happens from a
 manifest that still validates against the on-disk file.

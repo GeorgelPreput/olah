@@ -854,7 +854,7 @@ class BtManager:
     async def _disable_engine(self) -> None:
         """Toggle-off: stop the session thread cleanly, report disabled.
 
-        Policy (plan): abort queued/active jobs, remove handles, stop seed
+        Policy: abort queued/active jobs, remove handles, stop seed
         handles. Worker registration and the owner lock are KEPT so enable
         does not race a fresh worker/lock acquisition; a stale-generation
         bump discards in-flight verification results. All pending command
