@@ -18,8 +18,8 @@ import json
 import os
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
-from urllib.parse import quote, urlparse
+from typing import Any, Awaitable, Callable, Dict, List, Optional
+from urllib.parse import quote, unquote, urlparse
 
 import httpx
 
@@ -113,6 +113,24 @@ class CatalogProvider:
             logger.warning(f"BT catalog {self.name}: GET {url} returned non-JSON body")
             return None
 
+    async def _resolve_cached(
+        self, client: httpx.AsyncClient, ctx: BtFileContext,
+        fetch: Callable[[httpx.AsyncClient, BtFileContext], Awaitable[List[TorrentListing]]],
+    ) -> Optional[TorrentListing]:
+        cache_key = f"{self._cache_prefix}|{ctx.repo_type}|{ctx.repo_id}|{ctx.commit}|{ctx.file_path}|{ctx.expected_sha256}"
+        neg_key = NegativeCache.key(self.name, None, ctx)
+        cached = self._cache_get(cache_key)
+        if cached is None and await self._negative.get(neg_key):
+            return None
+        if cached is None:
+            # A cached None match still re-fetches: _cache_get returns None for it.
+            match = select_listing_for_file(self.name, await fetch(client, ctx), ctx)
+            if match is None:
+                await self._negative.set(neg_key, self._negative_ttl)
+            self._cache_put(cache_key, match)
+            return match
+        return cached
+
     # --- interface ---------------------------------------------------------
 
     async def resolve(self, client: httpx.AsyncClient, ctx: BtFileContext) -> Optional[TorrentListing]:
@@ -156,6 +174,7 @@ class CatalogProvider:
 
 class PirateFaceProvider(CatalogProvider):
     name = "pirateface"
+    _cache_prefix = "pf"
 
     def allowed_hosts(self) -> List[str]:
         return [urlparse(PIRATEFACE_BASE).netloc]
@@ -175,16 +194,7 @@ class PirateFaceProvider(CatalogProvider):
         magnet = entry.get("magnet")
         if not magnet:
             return None
-        files = []
-        for f in entry.get("files") or []:
-            if isinstance(f, dict) and isinstance(f.get("path"), str):
-                files.append(
-                    TorrentFile(
-                        path=f["path"],
-                        size=f.get("size") if isinstance(f.get("size"), int) else None,
-                        sha256=f.get("sha256") if isinstance(f.get("sha256"), str) else None,
-                    )
-                )
+        files = _parse_files(entry.get("files"))
         torrent_url = entry.get("torrent")
         if isinstance(torrent_url, str) and torrent_url:
             if torrent_url.startswith("/"):
@@ -224,34 +234,25 @@ class PirateFaceProvider(CatalogProvider):
         return []
 
     async def resolve(self, client: httpx.AsyncClient, ctx: BtFileContext) -> Optional[TorrentListing]:
-        cache_key = f"pf|{ctx.repo_type}|{ctx.repo_id}|{ctx.commit}|{ctx.file_path}|{ctx.expected_sha256}"
-        neg_key = NegativeCache.key("pirateface", None, ctx)
-        cached = self._cache_get(cache_key)
-        if cached is None and await self._negative.get(neg_key):
-            return None
-        if cached is None:
-            entries = await self._fetch_repo(client, ctx.repo_id)
-            quants = []
-            for e in entries:
-                q = e.get("quants")
-                if isinstance(q, list) and q:
-                    quants = q
-                    break
-            # Quant listings reference sub-torrents; fetch each quant's own
-            # listing (bounded: quants are a handful per model at most).
-            extra: List[Dict[str, Any]] = []
-            for q in quants[:16]:
-                quant_id = q.get("quant") if isinstance(q, dict) else None
-                if isinstance(quant_id, (str, int)):
-                    extra.extend(await self._fetch_repo(client, ctx.repo_id, str(quant_id)))
-            entries.extend(extra)
-            listings = [l for l in (self._entry_to_listing(e) for e in entries) if l]
-            match = select_listing_for_file(self.name, listings, ctx)
-            cached = match
-            if match is None:
-                await self._negative.set(neg_key, self._negative_ttl)
-            self._cache_put(cache_key, cached)
-        return cached
+        return await self._resolve_cached(client, ctx, self._resolve_fetch)
+
+    async def _resolve_fetch(self, client: httpx.AsyncClient, ctx: BtFileContext) -> List[TorrentListing]:
+        entries = await self._fetch_repo(client, ctx.repo_id)
+        quants = []
+        for e in entries:
+            q = e.get("quants")
+            if isinstance(q, list) and q:
+                quants = q
+                break
+        # Quant listings reference sub-torrents; fetch each quant's own
+        # listing (bounded: quants are a handful per model at most).
+        extra: List[Dict[str, Any]] = []
+        for q in quants[:16]:
+            quant_id = q.get("quant") if isinstance(q, dict) else None
+            if isinstance(quant_id, (str, int)):
+                extra.extend(await self._fetch_repo(client, ctx.repo_id, str(quant_id)))
+        entries.extend(extra)
+        return [l for l in (self._entry_to_listing(e) for e in entries) if l]
 
     async def resolve_repo(self, client: httpx.AsyncClient, repo_type: str, repo_id: str, commit: str) -> List[TorrentListing]:
         entries = await self._fetch_repo(client, repo_id)
@@ -264,6 +265,7 @@ class PirateFaceProvider(CatalogProvider):
 
 class OpenFaceProvider(CatalogProvider):
     name = "openface"
+    _cache_prefix = "of"
 
     def allowed_hosts(self) -> List[str]:
         return [urlparse(OPENFACE_BASE).netloc]
@@ -321,57 +323,42 @@ class OpenFaceProvider(CatalogProvider):
         return entries
 
     async def resolve(self, client: httpx.AsyncClient, ctx: BtFileContext) -> Optional[TorrentListing]:
-        cache_key = f"of|{ctx.repo_type}|{ctx.repo_id}|{ctx.commit}|{ctx.file_path}|{ctx.expected_sha256}"
-        neg_key = NegativeCache.key("openface", None, ctx)
-        cached = self._cache_get(cache_key)
-        if cached is None and await self._negative.get(neg_key):
-            return None
-        if cached is None:
-            listings: List[TorrentListing] = []
-            manifest = await self._fetch_repo(client, ctx.repo_type, ctx.repo_id)
-            if manifest is not None:
-                listing = self._manifest_to_listing(ctx.repo_type, manifest, None)
-                if listing is not None:
-                    listings.append(listing)
-                # Subset summaries may require per-subset fetches (bounded).
-                for sub in _manifest_subsets(manifest)[:8]:
-                    sub_manifest = await self._fetch_repo(client, ctx.repo_type, ctx.repo_id, sub)
-                    if sub_manifest is not None:
-                        sub_listing = self._manifest_to_listing(ctx.repo_type, sub_manifest, sub)
-                        if sub_listing is not None:
-                            listings.append(sub_listing)
-            if not listings:
-                # Snapshot fallback (slow JSONL, disk-cached).
-                for manifest in await self._fetch_snapshot(client):
-                    if not isinstance(manifest, dict):
-                        continue
-                    if manifest.get("repo") not in (ctx.repo_id, ctx.repo.split("/", 1)[-1]):
-                        continue
-                    listing = self._manifest_to_listing(ctx.repo_type, manifest, None)
-                    if listing is not None:
-                        listings.append(listing)
-            match = select_listing_for_file(self.name, listings, ctx)
-            cached = match
-            if match is None:
-                await self._negative.set(neg_key, self._negative_ttl)
-            self._cache_put(cache_key, cached)
-        return cached
+        return await self._resolve_cached(client, ctx, self._resolve_fetch)
+
+    async def _resolve_fetch(self, client: httpx.AsyncClient, ctx: BtFileContext) -> List[TorrentListing]:
+        listings: List[TorrentListing] = []
+        manifest = await self._fetch_repo(client, ctx.repo_type, ctx.repo_id)
+        if manifest is not None:
+            listing = self._manifest_to_listing(ctx.repo_type, manifest, None)
+            if listing is not None:
+                listings.append(listing)
+            # Subset summaries may require per-subset fetches (bounded).
+            for sub in _manifest_subsets(manifest)[:8]:
+                sub_manifest = await self._fetch_repo(client, ctx.repo_type, ctx.repo_id, sub)
+                if sub_manifest is not None:
+                    sub_listing = self._manifest_to_listing(ctx.repo_type, sub_manifest, sub)
+                    if sub_listing is not None:
+                        listings.append(sub_listing)
+        if not listings:
+            # Snapshot fallback (slow JSONL, disk-cached).
+            listings.extend(await self._snapshot_listings(client, ctx.repo_type, ctx.repo_id))
+        return listings
+
+    async def _snapshot_listings(self, client: httpx.AsyncClient, repo_type: str, repo_id: str) -> List[TorrentListing]:
+        return [
+            listing
+            for manifest in await self._fetch_snapshot(client)
+            if isinstance(manifest, dict)
+            and manifest.get("repo") in (repo_id, repo_id.split("/", 1)[-1])
+            and (listing := self._manifest_to_listing(repo_type, manifest, None)) is not None
+        ]
 
     def _manifest_to_listing(self, repo_type: str, manifest: Dict[str, Any], subset: Optional[str]) -> Optional[TorrentListing]:
         revision = manifest.get("revision") or manifest.get("commit")
         magnet = manifest.get("magnet_uri") or manifest.get("magnet")
         if not isinstance(revision, str) or not isinstance(magnet, str) or not magnet:
             return None
-        files = []
-        for f in manifest.get("files") or []:
-            if isinstance(f, dict) and isinstance(f.get("path"), str):
-                files.append(
-                    TorrentFile(
-                        path=f["path"],
-                        size=f.get("size") if isinstance(f.get("size"), int) else None,
-                        sha256=f.get("sha256") if isinstance(f.get("sha256"), str) else None,
-                    )
-                )
+        files = _parse_files(manifest.get("files"))
         infohash_v1 = manifest.get("infohash") or manifest.get("infohash_v1")
         infohash_v2 = manifest.get("infohash_v2") or manifest.get("btih_v2")
         repo_id = manifest.get("repo") or manifest.get("repoId") or ""
@@ -402,13 +389,8 @@ class OpenFaceProvider(CatalogProvider):
             listing = self._manifest_to_listing(repo_type, manifest, None)
             if listing is not None and listing.revision == commit:
                 listings.append(listing)
-        for manifest in await self._fetch_snapshot(client):
-            if not isinstance(manifest, dict):
-                continue
-            if manifest.get("repo") not in (repo_id, repo_id.split("/", 1)[-1]):
-                continue
-            listing = self._manifest_to_listing(repo_type, manifest, None)
-            if listing is not None and listing.revision == commit:
+        for listing in await self._snapshot_listings(client, repo_type, repo_id):
+            if listing.revision == commit:
                 listings.append(listing)
         return listings
 
@@ -458,11 +440,24 @@ _PROVIDER_CLASSES = {
 }
 
 
+def _parse_files(raw: Any) -> List[TorrentFile]:
+    files = []
+    for f in raw or []:
+        if isinstance(f, dict) and isinstance(f.get("path"), str):
+            files.append(
+                TorrentFile(
+                    path=f["path"],
+                    size=f.get("size") if isinstance(f.get("size"), int) else None,
+                    sha256=f.get("sha256") if isinstance(f.get("sha256"), str) else None,
+                )
+            )
+    return files
+
+
 def _magnet_trackers(magnet: str) -> List[str]:
     trackers = []
     for part in magnet.split("&"):
         if part.startswith("tr="):
-            from urllib.parse import unquote
             trackers.append(unquote(part[3:]))
     return trackers
 
